@@ -7,6 +7,26 @@ interface CachedImageProps extends React.ImgHTMLAttributes<HTMLImageElement> {
   fallback?: React.ReactNode;
 }
 
+const IMAGE_CACHE_NAME = 'visor-image-cache-v1';
+let sharedCachePromise: Promise<Cache | null> | null = null;
+const corsBlockedOrigins = new Set<string>();
+
+const getSharedCache = (): Promise<Cache | null> => {
+  if (typeof caches === 'undefined') return Promise.resolve(null);
+  if (!sharedCachePromise) {
+    sharedCachePromise = caches.open(IMAGE_CACHE_NAME).catch(() => null);
+  }
+  return sharedCachePromise;
+};
+
+const getOriginKey = (url: string): string => {
+  try {
+    return new URL(url, window.location.origin).origin;
+  } catch {
+    return '';
+  }
+};
+
 export const CachedImage: React.FC<CachedImageProps> = ({ src, className, fallback, ...props }) => {
   const [imgSrc, setImgSrc] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -15,65 +35,72 @@ export const CachedImage: React.FC<CachedImageProps> = ({ src, className, fallba
   useEffect(() => {
     if (!src) {
       setImgSrc(null);
+      setLoading(false);
+      setError(false);
+      return;
+    }
+
+    // Inline data URLs or blob URLs need no Cache API lookup
+    if (src.startsWith('data:') || src.startsWith('blob:')) {
+      setImgSrc(src);
+      setLoading(false);
+      setError(false);
       return;
     }
 
     setLoading(true);
     setError(false);
-    setImgSrc(null); // Clear previous image
-    
+    setImgSrc(null);
+
     let isMounted = true;
-    const cacheName = 'visor-image-cache-v1';
+    let createdObjectUrl: string | null = null;
+    const controller = new AbortController();
 
     async function loadImage() {
-      // 1. Try to open the cache
-      let cache: Cache | null = null;
-      try {
-        cache = await caches.open(cacheName);
-      } catch (e) {
-        // Cache API not available? Just use original URL
-        if (isMounted) {
-          setImgSrc(src);
-          setLoading(false);
+      const cache = await getSharedCache();
+      if (!isMounted) return;
+
+      if (cache) {
+        try {
+          const cachedResponse = await cache.match(src);
+          if (cachedResponse && isMounted) {
+            const blob = await cachedResponse.blob();
+            createdObjectUrl = URL.createObjectURL(blob);
+            setImgSrc(createdObjectUrl);
+            setLoading(false);
+            return;
+          }
+        } catch {
+          // Ignore Cache API read errors and fall through
         }
+      }
+
+      const originKey = getOriginKey(src);
+      if (!cache || (originKey && corsBlockedOrigins.has(originKey))) {
+        if (isMounted) setImgSrc(src);
         return;
       }
 
+      // Single network fetch: cache response and render from Blob URL to avoid double download
       try {
-        // 2. Check Cache API for the image
-        const cachedResponse = await cache.match(src);
-
-        if (cachedResponse) {
-          const blob = await cachedResponse.blob();
-          const localUrl = URL.createObjectURL(blob);
-          if (isMounted) {
-            setImgSrc(localUrl);
-            setLoading(false);
-          }
+        const response = await fetch(src, { signal: controller.signal });
+        if (!response.ok) {
+          if (isMounted) setImgSrc(src);
           return;
         }
-
-        // 3. Not in cache: Show original image immediately while we try to cache it
+        const blob = await response.blob();
+        // Store asynchronously without blocking display
+        cache.put(src, new Response(blob, { headers: response.headers })).catch(() => {});
         if (isMounted) {
-          setImgSrc(src);
-          // Note: we don't set loading to false yet, we'll let the <img> tag's onLoad handle it
+          createdObjectUrl = URL.createObjectURL(blob);
+          setImgSrc(createdObjectUrl);
+          setLoading(false);
         }
-
-        // 4. Try to fetch and cache in the background SILENTLY
-        // This might fail due to CORS, which is handled in the catch block
-        const response = await fetch(src);
-        if (response.ok) {
-          const responseToCache = response.clone();
-          await cache.put(src, responseToCache);
-          
-          // Optional: update to blob URL for future loads, but since we already set src, 
-          // we'll just let the current img tag keep loading from the network.
-        }
-      } catch (err) {
-        // Silicon Valley "Fail Silence" - CORS often blocks manual fetch
-        if (isMounted) {
-          setImgSrc(src);
-        }
+      } catch (err: any) {
+        if (err?.name === 'AbortError') return;
+        // Mark origin as CORS-blocked for this session so future images load directly
+        if (originKey) corsBlockedOrigins.add(originKey);
+        if (isMounted) setImgSrc(src);
       }
     }
 
@@ -81,17 +108,20 @@ export const CachedImage: React.FC<CachedImageProps> = ({ src, className, fallba
 
     return () => {
       isMounted = false;
-      if (imgSrc && imgSrc.startsWith('blob:')) {
-        URL.revokeObjectURL(imgSrc);
+      controller.abort();
+      if (createdObjectUrl) {
+        URL.revokeObjectURL(createdObjectUrl);
       }
     };
   }, [src]);
 
-  if (!src) return (
-    <div className={`bg-slate-100 flex items-center justify-center ${className}`}>
-        <ImageIcon className="w-6 h-6 text-slate-300" />
-    </div>
-  );
+  if (!src) {
+    return (
+      <div className={`bg-slate-100 flex items-center justify-center ${className}`}>
+        {fallback || <ImageIcon className="w-6 h-6 text-slate-300" />}
+      </div>
+    );
+  }
 
   return (
     <div className={`relative overflow-hidden ${className}`}>
@@ -100,16 +130,18 @@ export const CachedImage: React.FC<CachedImageProps> = ({ src, className, fallba
           <Loader2 className="w-5 h-5 text-indigo-400 animate-spin" />
         </div>
       )}
-      
+
       {error ? (
         <div className="absolute inset-0 flex items-center justify-center bg-slate-100">
-           <ImageIcon className="w-6 h-6 text-slate-300" />
+          {fallback || <ImageIcon className="w-6 h-6 text-slate-300" />}
         </div>
-      ) : (
+      ) : imgSrc ? (
         <img
           {...props}
-          src={imgSrc || src}
-          className={`w-full h-full object-cover transition-opacity duration-500 ${loading ? 'opacity-0' : 'opacity-100'}`}
+          src={imgSrc}
+          loading="lazy"
+          decoding="async"
+          className={`w-full h-full object-cover transition-opacity duration-300 ${loading ? 'opacity-0' : 'opacity-100'}`}
           referrerPolicy="no-referrer"
           onLoad={() => setLoading(false)}
           onError={() => {
@@ -117,7 +149,7 @@ export const CachedImage: React.FC<CachedImageProps> = ({ src, className, fallba
             setLoading(false);
           }}
         />
-      )}
+      ) : null}
     </div>
   );
 };

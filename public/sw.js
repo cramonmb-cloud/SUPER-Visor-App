@@ -1,8 +1,7 @@
-const CACHE_NAME = 'visor-app-v7.42';
+const CACHE_NAME = 'visor-app-v7.52';
 const urlsToCache = [
   '/',
   '/index.html',
-  '/manifest.json',
   '/route-map-visit.png'
 ];
 
@@ -31,7 +30,12 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
 
-  // Check if we are online and request is external or not in cache scope
+  const url = new URL(event.request.url);
+  if (url.origin !== self.location.origin || url.pathname.startsWith('/api/')) {
+    return;
+  }
+
+  // Network-first for same-origin app assets only (never cache API responses)
   event.respondWith(
     fetch(event.request)
       .then((response) => {

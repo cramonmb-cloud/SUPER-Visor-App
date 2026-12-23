@@ -1,16 +1,65 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, Suspense } from 'react';
 import { motion } from 'motion/react';
 import { Supervisor, Client, Visit, QRCodeBatch, AppState, SystemUser, RegistrationRules, DeviceMetadata, WorkWeek, Guarantee, Financiera, UserRole, GuarantorRange, Guarantor, ApiPermission, ApiKey } from '../types';
 import { Users, User, QrCode, MapPin, Plus, RefreshCw, Trash2, Printer, FileText, Settings, Save, Archive, Camera, Shield, UserPlus, UserCheck, Pencil, X, Map as MapIcon, Filter, Eye, ImageIcon, Globe, Home, Calendar, PlayCircle, StopCircle, Clock, CheckCircle, Palette, Info, Monitor, Cpu, HardDrive, Smartphone, AlertTriangle, ArrowRight, ShieldCheck, ShieldAlert, ChevronDown, ChevronUp, DollarSign, Download, FileJson, Hash, Loader2, Image as ImageIconLucide, Zap, Activity, History, UserCog, CheckSquare, Square, Search, RotateCcw, Terminal, Key, Fingerprint, ChevronLeft, ChevronRight, Building2, LayoutGrid, Sparkles, UserMinus, Unlink, Upload } from 'lucide-react';
-import { jsPDF } from "jspdf";
-import html2canvas from "html2canvas";
-import QRCode from "qrcode";
-import JSZip from "jszip";
-import { VisitsMap } from './VisitsMap';
 import { CachedImage } from './CachedImage';
-import { AdminPanelV2 } from './AdminPanelV2';
-import { removeAccents, getClientLoanCycle, ClientLoanCycle, WEEKDAY_NAMES, CYCLE_DAY_OPTIONS } from '../constants';
+import { storage } from '../services/firebase';
+import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
+import { removeAccents, normalizePersonName, buildWeeksIndex, getClientLoanCycle, getClientLoanCycleIndexed, getWeekEnd, ClientLoanCycle, WEEKDAY_NAMES, CYCLE_DAY_OPTIONS } from '../constants';
 import { VERSION } from '../version';
+import {
+  CheckClientCompletionResult,
+  countEffectiveGuarantees,
+  normalizeGuarantees,
+  checkClientCompleteness,
+  hasAnyVerifiedAval,
+  shortDateFormatter,
+  shortTimeFormatter
+} from '../utils/clientUtils';
+
+export { countEffectiveGuarantees, normalizeGuarantees, checkClientCompleteness };
+export type { CheckClientCompletionResult };
+
+const VisitsMap = React.lazy(() =>
+  import('./VisitsMap').then((m) => ({ default: m.VisitsMap }))
+);
+const AdminPanelV2 = React.lazy(() =>
+  import('./AdminPanelV2').then((m) => ({ default: m.AdminPanelV2 }))
+);
+
+const compressImageForSettings = (file: File): Promise<Blob> => {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.readAsDataURL(file);
+    reader.onload = (event) => {
+      const img = new Image();
+      img.src = event.target?.result as string;
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        const maxWidth = 1280;
+        let { width, height } = img;
+        if (width > maxWidth) {
+          height = Math.round((height * maxWidth) / width);
+          width = maxWidth;
+        }
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx?.drawImage(img, 0, 0, width, height);
+        canvas.toBlob(
+          (blob) => {
+            if (!blob) reject(new Error('No se pudo comprimir la imagen'));
+            else resolve(blob);
+          },
+          'image/jpeg',
+          0.75
+        );
+      };
+      img.onerror = reject;
+    };
+    reader.onerror = reject;
+  });
+};
 
 interface AdminPanelProps {
   data: AppState;
@@ -62,146 +111,32 @@ const BANNER_COLORS = [
     { name: 'Negro', hex: '#1e293b', class: 'bg-slate-800' },
 ];
 
-export interface CheckClientCompletionResult {
-    isComplete: boolean;
-    missing: string[];
-}
-
-export const countEffectiveGuarantees = (guarantees?: (Guarantee | { description: string } | string | null | undefined)[]): number => {
-    if (!guarantees || !Array.isArray(guarantees) || guarantees.length === 0) return 0;
-    return guarantees.reduce((sum, item) => {
-        if (!item) return sum;
-        const desc = typeof item === 'string' ? item : (typeof item === 'object' && 'description' in item ? item.description : '');
-        if (!desc || typeof desc !== 'string' || !desc.trim()) return sum;
-        const subItems = desc.split(/[,;\n]+/).map(s => s.trim()).filter(s => s.length >= 2);
-        return sum + Math.max(1, subItems.length);
-    }, 0);
-};
-
-export const normalizeGuarantees = (guarantees?: (Guarantee | { description: string } | string | null | undefined)[]): Guarantee[] => {
-    if (!guarantees || !Array.isArray(guarantees) || guarantees.length === 0) return [];
-    const result: Guarantee[] = [];
-    guarantees.forEach(item => {
-        if (!item) return;
-        const desc = typeof item === 'string' ? item : (typeof item === 'object' && 'description' in item ? item.description : '');
-        if (!desc || typeof desc !== 'string' || !desc.trim()) return;
-        const parts = desc.split(/[,;\n]+/).map(s => s.trim().toUpperCase()).filter(s => s.length >= 2);
-        if (parts.length <= 1) {
-            const clean = desc.trim().toUpperCase();
-            if (!result.some(r => r.description === clean)) {
-                result.push({ description: clean });
-            }
-        } else {
-            parts.forEach(p => {
-                const clean = p.trim().toUpperCase();
-                if (clean && !result.some(r => r.description === clean)) {
-                    result.push({ description: clean });
-                }
-            });
-        }
-    });
-    return result;
-};
-
-export const checkClientCompleteness = (client: Client, financiera?: Financiera): CheckClientCompletionResult => {
-    if (client.isManuallyApproved) {
-        return {
-            isComplete: true,
-            missing: []
-        };
-    }
-    const missing: string[] = [];
-    if (!client.name || client.name.trim() === '') missing.push('Nombre');
-    if (!client.address || client.address.trim() === '') missing.push('Domicilio');
-    if (!client.cellphone || client.cellphone.trim() === '') missing.push('Teléfono');
-    if (!client.creditAmount || client.creditAmount <= 0) missing.push('Monto Crédito');
-    
-    if (financiera?.requireClientPhoto && !client.clientPhotoUrl) missing.push('Foto Cliente');
-    if (financiera?.requireFacade !== false && !client.facadeUrl) missing.push('Foto Fachada (P.D)');
-    
-    // Check Client Guarantees
-    const minGuarantees = financiera?.minGuarantees ?? 0;
-    if (minGuarantees > 0 && countEffectiveGuarantees(client.guarantees) < minGuarantees) {
-        missing.push(`Garantías Cliente (Mínimo: ${minGuarantees})`);
-    }
-
-    // Guarantors logic
-    const creditAmount = client.creditAmount || 0;
-    let requiredGuarantors = 1;
-    if (financiera?.guarantorRules && financiera.guarantorRules.length > 0) {
-        const match = financiera.guarantorRules.find(r => creditAmount >= r.minAmount && creditAmount <= r.maxAmount);
-        if (match) requiredGuarantors = match.requiredGuarantors;
-        else {
-            const sortedRules = [...financiera.guarantorRules].sort((a,b) => b.minAmount - a.minAmount);
-            if (creditAmount > sortedRules[0].maxAmount) {
-                requiredGuarantors = sortedRules[0].requiredGuarantors;
-            }
-        }
-    }
-
-    const hasGuarantorsArray = client.avales && client.avales.length > 0;
-    const hasSingleAval = client.avalName && client.avalName.trim() !== '';
-
-    if (!hasGuarantorsArray && !hasSingleAval && requiredGuarantors > 0) {
-        missing.push(`Avales Registrados (Req: ${requiredGuarantors})`);
-    } else {
-        let providedGuarantors = 0;
-        const minGuaranteesForAval = financiera?.minGuaranteesForAval ?? 0;
-        const reqAvalGuarantees = !!financiera?.requireGuaranteesForAval || minGuaranteesForAval > 0;
-        const effectiveMinAvalG = minGuaranteesForAval > 0 ? minGuaranteesForAval : (reqAvalGuarantees ? 1 : 0);
-        
-        if (hasGuarantorsArray && client.avales) {
-            providedGuarantors = client.avales.length;
-            client.avales.forEach((g, i) => {
-                if (!g.name || !g.name.trim() || !g.address || !g.address.trim() || !g.cellphone) {
-                    missing.push(`Datos incompletos Aval ${i+1}`);
-                }
-                if (financiera?.requireGuarantorFacade !== false && !g.facadeUrl && (i > 0 || !client.avalFacadeUrl)) {
-                    missing.push(`Fachada Aval ${i+1}`);
-                }
-                if (effectiveMinAvalG > 0 && countEffectiveGuarantees(g.guarantees) < effectiveMinAvalG) {
-                    missing.push(`Garantías Aval ${i+1} (Mínimo: ${effectiveMinAvalG})`);
-                }
-            });
-        } else if (hasSingleAval) {
-            providedGuarantors = 1;
-            if (!client.avalAddress || !client.avalAddress.trim() || !client.avalCellphone) {
-                 missing.push('Datos Aval Principal');
-            }
-            if (financiera?.requireGuarantorFacade !== false && !client.avalFacadeUrl && !client.avalVisitTimestamp) {
-                 missing.push(`Fachada Aval Principal`);
-            }
-            const primaryGuarantees = client.avales?.[0]?.guarantees;
-            if (effectiveMinAvalG > 0 && countEffectiveGuarantees(primaryGuarantees) < effectiveMinAvalG) {
-                 missing.push(`Garantías Aval Principal (Mínimo: ${effectiveMinAvalG})`);
-            }
-        }
-        
-        if (providedGuarantors < requiredGuarantors) {
-            missing.push(`Faltan Avales (Req: ${requiredGuarantors}, Hay: ${providedGuarantors})`);
-        }
-    }
-    
-    return {
-        isComplete: missing.length === 0,
-        missing
-    };
-};
-
 export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
+  // Wrapper fixes React Rules of Hooks violation (no early return before hooks)
+  if (props.data.settings?.adminDesignVersion === 'v2') {
+    return (
+      <Suspense fallback={
+        <div className="p-12 flex items-center justify-center">
+          <Loader2 className="w-8 h-8 text-indigo-600 animate-spin" />
+        </div>
+      }>
+        <AdminPanelV2 {...props} />
+      </Suspense>
+    );
+  }
+  return <AdminPanelV1 {...props} />;
+};
+
+const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
   const { 
     data, isSuperAdmin, isViewer, viewerCanCreateSups, viewerCanManageWeeks, onAddSupervisor, onUpdateSupervisor, onGenerateQR, onDeleteSupervisor, onUpdateSettings, onAddSystemUser, onUpdateSystemUser, onDeleteSystemUser, onAddFinanciera, onUpdateFinanciera, onDeleteFinanciera, onDeleteQRBatch, onBatchUpdateSupervisors, onUpdateClient, onDeleteClient, onFetchClient, onSearchClientsByName, onMoveClientsToWeek, onMoveClientsToFinanciera, onMoveClientsToSupervisor, fullSupervisorsList, onCreateWeek, onCloseWeek, onReopenWeek, onAddManualWeek, onDeleteWeek, onMigrateWeeksToLaFortuna, onAddApiKey, onUpdateApiKey, onDeleteApiKey
   } = props;
-
-  // DESIGN SWITCHER - Permite renderizar la nueva v2 si está activa
-  if (data.settings?.adminDesignVersion === 'v2') {
-    return <AdminPanelV2 {...props} />;
-  }
 
   const [activeTab, setActiveTab] = useState<'supervisors' | 'qrs' | 'clients' | 'settings' | 'map' | 'avales'>('supervisors');
   const [settingsSubTab, setSettingsSubTab] = useState<'general' | 'financieras' | 'semanas' | 'usuarios' | 'administradores' | 'api' | 'mantenimiento'>('general');
   const [isSettingsMenuExpanded, setIsSettingsMenuExpanded] = useState(false);
   const [isSearchingGlobal, setIsSearchingGlobal] = useState(false);
+  const [globalSearchStatus, setGlobalSearchStatus] = useState<string | null>(null);
   
   // MODALS STATE
   const [selectedSupervisorDetails, setSelectedSupervisorDetails] = useState<Supervisor | null>(null);
@@ -306,23 +241,101 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
   const [showMergeDuplicatesModal, setShowMergeDuplicatesModal] = useState(false);
   const [isMergingDuplicates, setIsMergingDuplicates] = useState(false);
 
-  const duplicateClientGroups = React.useMemo(() => {
+  // Memoized O(1) lookup indexes built once per snapshot update (turns O(C*V) / O(C*W log W) into O(C+V+W log W))
+  const financierasById = useMemo(() => {
+    const map = new Map<string, Financiera>();
+    for (const f of data.financieras) map.set(f.id, f);
+    return map;
+  }, [data.financieras]);
+
+  const supervisorsById = useMemo(() => {
+    const map = new Map<string, Supervisor>();
+    for (const s of data.supervisors) map.set(s.id, s);
+    return map;
+  }, [data.supervisors]);
+
+  const weeksIndex = useMemo(() => buildWeeksIndex(data.weeks), [data.weeks]);
+
+  const visitStatsByClient = useMemo(() => {
+    const map = new Map<string, { lastVisit: Visit; count: number; hasRenewal: boolean }>();
+    for (let i = 0; i < data.visits.length; i++) {
+      const v = data.visits[i];
+      const existing = map.get(v.clientId);
+      if (!existing) {
+        map.set(v.clientId, { lastVisit: v, count: 1, hasRenewal: Boolean(v.isRenewal) });
+      } else {
+        existing.count += 1;
+        if (v.isRenewal) existing.hasRenewal = true;
+        if (v.timestamp > existing.lastVisit.timestamp) existing.lastVisit = v;
+      }
+    }
+    return map;
+  }, [data.visits]);
+
+  const clientIdsSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const c of data.clients) set.add(c.id);
+    return set;
+  }, [data.clients]);
+
+  const { clientsByNormName, avalPhotosByNormName } = useMemo(() => {
+    const byName = new Map<string, Client>();
+    const photos = new Map<string, { facadeUrl: string; photoUrl: string }>();
+    for (let i = 0; i < data.clients.length; i++) {
+      const c = data.clients[i];
+      if (c.isArchived) continue;
+      const cNorm = normalizePersonName(c.name);
+      if (cNorm && !byName.has(cNorm)) {
+        byName.set(cNorm, c);
+      }
+      if (Array.isArray(c.avales)) {
+        for (const a of c.avales) {
+          const aNorm = normalizePersonName(a?.name);
+          if (!aNorm) continue;
+          const prev = photos.get(aNorm);
+          if (!prev) {
+            if (a.facadeUrl || a.photoUrl) {
+              photos.set(aNorm, { facadeUrl: a.facadeUrl || '', photoUrl: a.photoUrl || '' });
+            }
+          } else {
+            if (!prev.facadeUrl && a.facadeUrl) prev.facadeUrl = a.facadeUrl;
+            if (!prev.photoUrl && a.photoUrl) prev.photoUrl = a.photoUrl;
+          }
+        }
+      }
+      if (c.avalName && (c.avalFacadeUrl || c.avalPhotoUrl)) {
+        const aNorm = normalizePersonName(c.avalName);
+        if (aNorm) {
+          const prev = photos.get(aNorm);
+          if (!prev) {
+            photos.set(aNorm, { facadeUrl: c.avalFacadeUrl || '', photoUrl: c.avalPhotoUrl || '' });
+          } else {
+            if (!prev.facadeUrl && c.avalFacadeUrl) prev.facadeUrl = c.avalFacadeUrl;
+            if (!prev.photoUrl && c.avalPhotoUrl) prev.photoUrl = c.avalPhotoUrl;
+          }
+        }
+      }
+    }
+    return { clientsByNormName: byName, avalPhotosByNormName: photos };
+  }, [data.clients]);
+
+  const duplicateClientGroups = useMemo(() => {
     const map = new Map<string, Client[]>();
     data.clients.forEach(c => {
       if (c.isArchived) return;
-      const norm = removeAccents((c.name || '').trim().replace(/\s+/g, ' ').toUpperCase());
+      const norm = normalizePersonName(c.name);
       if (!norm || norm.length < 3) return;
       const finId = c.financieraId || 'SIN_FINANCIERA';
       const key = `${finId}:::${norm}`;
-      const list = map.get(key) || [];
-      list.push(c);
-      map.set(key, list);
+      const list = map.get(key);
+      if (list) list.push(c);
+      else map.set(key, [c]);
     });
     return Array.from(map.entries())
-      .filter(([_, list]) => list.length > 1)
+      .filter(([, list]) => list.length > 1)
       .map(([key, list]) => {
         const finId = list[0].financieraId;
-        const finName = data.financieras.find(f => f.id === finId)?.name || 'SIN FINANCIERA';
+        const finName = (finId && financierasById.get(finId)?.name) || 'SIN FINANCIERA';
         return {
           key,
           normName: key,
@@ -332,7 +345,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
           clients: [...list].sort((a, b) => (b.registeredAt || 0) - (a.registeredAt || 0))
         };
       });
-  }, [data.clients, data.financieras]);
+  }, [data.clients, financierasById]);
 
   const handleMergeAllDuplicates = async () => {
     if (duplicateClientGroups.length === 0) return;
@@ -400,6 +413,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
   const [filterFinancieraId, setFilterFinancieraId] = useState<string>('ALL');
   const [filterClientActivity, setFilterClientActivity] = useState<'ALL' | 'ACTIVE' | 'INACTIVE'>('ALL');
   const [clientSearchTerm, setClientSearchTerm] = useState('');
+  const [debouncedClientSearch, setDebouncedClientSearch] = useState('');
   const [activeCompletionFilters, setActiveCompletionFilters] = useState<('COMPLETE' | 'INCOMPLETE' | 'RENEWAL')[]>([]);
   const [guarantorSearchTerm, setGuarantorSearchTerm] = useState('');
   const [clientsPage, setClientsPage] = useState(1);
@@ -410,105 +424,80 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
   const [guarantorsPerPage, setGuarantorsPerPage] = useState<number | 'ALL'>(20);
   const [guarantorsSortOrder, setGuarantorsSortOrder] = useState<'DESC' | 'ASC'>('DESC');
 
+  // Debounce search input so typing stays instant even on thousands of clients
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebouncedClientSearch(clientSearchTerm);
+    }, 150);
+    return () => clearTimeout(t);
+  }, [clientSearchTerm]);
+
   // Reset pagination when filters change
   useEffect(() => {
     setClientsPage(1);
-  }, [clientSearchTerm, filterWeekId, filterFinancieraId, filterSupervisorId, filterClientActivity, activeCompletionFilters]);
+  }, [debouncedClientSearch, filterWeekId, filterFinancieraId, filterSupervisorId, filterClientActivity, activeCompletionFilters]);
 
   useEffect(() => {
     setGuarantorsPage(1);
   }, [guarantorSearchTerm, filterWeekId, filterFinancieraId, filterSupervisorId, guarantorsSortOrder]);
 
-  // CASCADE FILTER RESETS
+  // Consolidated cascading filter validation (single source of truth; removed contradictory duplicate effects)
   useEffect(() => {
     if (filterFinancieraId === 'ALL') return;
-    
-    // Validate supervisor belongs to financiera
     if (filterSupervisorId !== 'ALL') {
-      const sup = data.supervisors.find(s => s.id === filterSupervisorId);
+      const sup = supervisorsById.get(filterSupervisorId);
       if (sup && sup.financieraId !== filterFinancieraId) {
         setFilterSupervisorId('ALL');
       }
     }
-    
-    // Validate week belongs to financiera
     if (filterWeekId !== 'ALL' && filterWeekId !== 'CURRENT') {
-      const week = data.weeks.find(w => w.id === filterWeekId);
+      const week = weeksIndex.byId.get(filterWeekId);
       if (week && week.financieraId !== filterFinancieraId) {
         setFilterWeekId('CURRENT');
       }
     }
-  }, [filterFinancieraId]);
+  }, [filterFinancieraId, filterSupervisorId, filterWeekId, supervisorsById, weeksIndex]);
 
   useEffect(() => {
     if (filterSupervisorId === 'ALL') return;
-    const sup = data.supervisors.find(s => s.id === filterSupervisorId);
+    const sup = supervisorsById.get(filterSupervisorId);
     if (!sup || !sup.financieraId) return;
-
-    // Validate week against supervisor's financiera
     if (filterWeekId !== 'ALL' && filterWeekId !== 'CURRENT') {
-      const week = data.weeks.find(w => w.id === filterWeekId);
+      const week = weeksIndex.byId.get(filterWeekId);
       if (week && week.financieraId !== sup.financieraId) {
         setFilterWeekId('CURRENT');
       }
     }
-  }, [filterSupervisorId]);
+  }, [filterSupervisorId, filterWeekId, supervisorsById, weeksIndex]);
 
   const [supFinIdFilter, setSupFinIdFilter] = useState('ALL');
-
-  // Filtered lists for dropdowns (Cascading)
   const [isMapFullScreen, setIsMapFullScreen] = useState(false);
 
-  // Link filters: Financiera -> Supervisor -> Week
-  useEffect(() => {
-    // If we select a specific financiera, ensure the current supervisor belongs to it
-    if (filterFinancieraId !== 'ALL') {
-      const currentSup = data.supervisors.find(s => s.id === filterSupervisorId);
-      if (currentSup && currentSup.financieraId !== filterFinancieraId) {
-        setFilterSupervisorId('ALL');
-      }
-    }
-  }, [filterFinancieraId, data.supervisors, filterSupervisorId]);
+  const filteredWeeksForDropdown = useMemo(() => {
+    const supFin = filterSupervisorId !== 'ALL' ? supervisorsById.get(filterSupervisorId)?.financieraId : undefined;
+    return data.weeks.filter(w => {
+      if (filterFinancieraId !== 'ALL' && w.financieraId !== filterFinancieraId) return false;
+      if (supFin && w.financieraId !== supFin) return false;
+      return true;
+    }).sort((a, b) => b.startDate - a.startDate);
+  }, [data.weeks, filterFinancieraId, filterSupervisorId, supervisorsById]);
 
-  useEffect(() => {
-    // If we select a specific supervisor, ensure the current week belongs to their financiera
-    if (filterSupervisorId !== 'ALL') {
-      const sup = data.supervisors.find(s => s.id === filterSupervisorId);
-      if (sup && sup.financieraId) {
-        const currentWeek = data.weeks.find(w => w.id === filterWeekId);
-        if (currentWeek && currentWeek.financieraId !== sup.financieraId) {
-          setFilterWeekId('ALL');
-        }
-      }
-    }
-  }, [filterSupervisorId, data.weeks, filterWeekId]);
+  const filteredSupervisorsForDropdown = useMemo(() => {
+    if (filterFinancieraId === 'ALL') return data.supervisors;
+    return data.supervisors.filter(s => s.financieraId === filterFinancieraId);
+  }, [data.supervisors, filterFinancieraId]);
 
-  const filteredWeeksForDropdown = data.weeks.filter(w => {
-    if (filterFinancieraId !== 'ALL' && w.financieraId !== filterFinancieraId) return false;
-    if (filterSupervisorId !== 'ALL') {
-      const sup = data.supervisors.find(s => s.id === filterSupervisorId);
-      if (sup && sup.financieraId && w.financieraId !== sup.financieraId) return false;
-    }
-    return true;
-  }).sort((a,b) => b.startDate - a.startDate);
-
-  const filteredSupervisorsForDropdown = data.supervisors.filter(s => {
-    if (filterFinancieraId !== 'ALL' && s.financieraId !== filterFinancieraId) return false;
-    return true;
-  });
-
-  const resolveAvalPhotos = React.useCallback((avalName?: string, currentFacade?: string, currentPhoto?: string) => {
+  const resolveAvalPhotos = useCallback((avalName?: string, currentFacade?: string, currentPhoto?: string) => {
     if (!avalName) return { facadeUrl: currentFacade || '', photoUrl: currentPhoto || '' };
-    const norm = avalName.trim().toUpperCase();
+    const norm = normalizePersonName(avalName);
     if (!norm) return { facadeUrl: currentFacade || '', photoUrl: currentPhoto || '' };
 
     let facade = currentFacade || '';
     let photo = currentPhoto || '';
-
     if (facade && photo) return { facadeUrl: facade, photoUrl: photo };
 
-    // 1. Check if person is a Client with their own credit
-    const clientMatch = data.clients.find(c => !c.isArchived && c.name.trim().toUpperCase() === norm);
+    // 1. O(1) check if person is a Client with their own credit
+    const clientMatch = clientsByNormName.get(norm);
     if (clientMatch) {
       if (!photo && clientMatch.clientPhotoUrl) photo = clientMatch.clientPhotoUrl;
       if (!facade && clientMatch.facadeUrl) facade = clientMatch.facadeUrl;
@@ -516,30 +505,36 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
 
     if (facade && photo) return { facadeUrl: facade, photoUrl: photo };
 
-    // 2. Check other clients where this person is registered as an aval
-    for (const c of data.clients) {
-      if (c.isArchived) continue;
-      if (c.avales && c.avales.length > 0) {
-        for (const a of c.avales) {
-          if (a.name && a.name.trim().toUpperCase() === norm) {
-            if (!photo && a.photoUrl) photo = a.photoUrl;
-            if (!facade && a.facadeUrl) facade = a.facadeUrl;
-          }
-          if (facade && photo) break;
-        }
-      }
-      if (c.avalName && c.avalName.trim().toUpperCase() === norm) {
-        if (!photo && c.avalPhotoUrl) photo = c.avalPhotoUrl;
-        if (!facade && c.avalFacadeUrl) facade = c.avalFacadeUrl;
-      }
-      if (facade && photo) break;
+    // 2. O(1) check from pre-indexed aval photos map
+    const avalMatch = avalPhotosByNormName.get(norm);
+    if (avalMatch) {
+      if (!photo && avalMatch.photoUrl) photo = avalMatch.photoUrl;
+      if (!facade && avalMatch.facadeUrl) facade = avalMatch.facadeUrl;
     }
 
     return { facadeUrl: facade, photoUrl: photo };
-  }, [data.clients]);
+  }, [clientsByNormName, avalPhotosByNormName]);
 
-  // Mejoramos la lógica de filtrado para manejar ciclos independientes por financiera
-  const uniqueGuarantors = React.useMemo(() => {
+  // Helper: check whether client falls into selected week filter using O(1) weeksIndex
+  const matchesWeekFilter = useCallback((c: Client): boolean => {
+    if (filterWeekId === 'ALL') return true;
+    if (filterWeekId === 'CURRENT') {
+      const latestActiveWeek = c.financieraId ? weeksIndex.latestActiveByFin.get(c.financieraId) : undefined;
+      if (!latestActiveWeek) return false;
+      if (c.weekId) return c.weekId === latestActiveWeek.id;
+      const end = getWeekEnd(latestActiveWeek);
+      return c.registeredAt >= latestActiveWeek.startDate && c.registeredAt <= end;
+    }
+    if (c.weekId) return c.weekId === filterWeekId;
+    const targetWeek = weeksIndex.byId.get(filterWeekId);
+    if (!targetWeek) return false;
+    const end = getWeekEnd(targetWeek);
+    return c.registeredAt >= targetWeek.startDate && c.registeredAt <= end;
+  }, [filterWeekId, weeksIndex]);
+
+  // Mejoramos la lógica de filtrado para manejar ciclos independientes por financiera (O(C + G))
+  const uniqueGuarantors = useMemo(() => {
+    if (activeTab !== 'avales') return [];
     const guarantorMap: Record<string, {
         name: string;
         address: string;
@@ -550,47 +545,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
         activeClientsCount: number;
     }> = {};
 
-    // Filter clients based on current selection to build the guarantor directory contextually
     const sourceClients = data.clients.filter(c => {
-        // 1. Filtro por Supervisor
         if (filterSupervisorId !== 'ALL' && c.supervisorId !== filterSupervisorId) return false;
-        
-        // 2. Filtro por Financiera
         if (filterFinancieraId !== 'ALL' && c.financieraId !== filterFinancieraId) return false;
-        
-        // 3. Filtro por Semana/Ciclo
-        if (filterWeekId !== 'ALL') {
-            if (filterWeekId === 'CURRENT') {
-                const latestActiveWeek = data.weeks
-                    .filter(w => w.isActive && w.financieraId === c.financieraId)
-                    .sort((a, b) => b.startDate - a.startDate)[0];
-                if (!latestActiveWeek) return false;
-                if (c.weekId) {
-                    if (c.weekId !== latestActiveWeek.id) return false;
-                } else {
-                    const end = latestActiveWeek.endDate || (latestActiveWeek.startDate + 7 * 24 * 60 * 60 * 1000);
-                    if (c.registeredAt < latestActiveWeek.startDate || c.registeredAt > end) return false;
-                }
-            } else {
-                if (c.weekId) {
-                    if (c.weekId !== filterWeekId) return false;
-                } else {
-                    const targetWeek = data.weeks.find(w => w.id === filterWeekId);
-                    if (!targetWeek) return false;
-                    const end = targetWeek.endDate || (targetWeek.startDate + 7 * 24 * 60 * 60 * 1000);
-                    if (c.registeredAt < targetWeek.startDate || c.registeredAt > end) return false;
-                }
-            }
-        }
-
-        // Hide archived by default for the guarantor consolidation to focus on active risks
+        if (!matchesWeekFilter(c)) return false;
         if (c.isArchived) return false;
-        
         return true;
     });
 
+    const nowTs = Date.now();
     sourceClients.forEach(client => {
-        const clientCycle = getClientLoanCycle(client, data.weeks);
+        const clientCycle = getClientLoanCycleIndexed(client, weeksIndex, nowTs);
         const clientItem = {
             id: client.id,
             name: client.name,
@@ -598,51 +563,52 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
             cycleLabel: clientCycle.cycleLabel
         };
 
-        // Collect from legacy field
         if (client.avalName) {
-            const name = client.avalName.trim().toUpperCase();
-            if (!guarantorMap[name]) {
-                guarantorMap[name] = {
-                    name: client.avalName.toUpperCase(),
-                    address: client.avalAddress || '',
-                    cellphone: client.avalCellphone || '',
-                    guarantorInstance: { 
-                        name: client.avalName, 
-                        address: client.avalAddress, 
-                        cellphone: client.avalCellphone,
-                        facadeUrl: client.avalFacadeUrl,
-                        photoUrl: client.avalPhotoUrl
-                    },
-                    clients: [],
-                    activeClientsCount: 0
-                };
+            const name = normalizePersonName(client.avalName);
+            if (name) {
+                if (!guarantorMap[name]) {
+                    guarantorMap[name] = {
+                        name: client.avalName.trim().toUpperCase(),
+                        address: client.avalAddress || '',
+                        cellphone: client.avalCellphone || '',
+                        guarantorInstance: { 
+                            name: client.avalName, 
+                            address: client.avalAddress, 
+                            cellphone: client.avalCellphone,
+                            facadeUrl: client.avalFacadeUrl,
+                            photoUrl: client.avalPhotoUrl
+                        },
+                        clients: [],
+                        activeClientsCount: 0
+                    };
+                }
+                if (!guarantorMap[name].clients.some(c => c.id === client.id)) {
+                    guarantorMap[name].clients.push(clientItem);
+                }
+                if (!guarantorMap[name].address && client.avalAddress) guarantorMap[name].address = client.avalAddress;
+                if (!guarantorMap[name].cellphone && client.avalCellphone) guarantorMap[name].cellphone = client.avalCellphone;
+                if (!guarantorMap[name].guarantorInstance.photoUrl && client.avalPhotoUrl) guarantorMap[name].guarantorInstance.photoUrl = client.avalPhotoUrl;
+                if (!guarantorMap[name].guarantorInstance.facadeUrl && client.avalFacadeUrl) guarantorMap[name].guarantorInstance.facadeUrl = client.avalFacadeUrl;
             }
-            if (!guarantorMap[name].clients.some(c => c.id === client.id)) {
-                guarantorMap[name].clients.push(clientItem);
-            }
-            if (!guarantorMap[name].address && client.avalAddress) guarantorMap[name].address = client.avalAddress;
-            if (!guarantorMap[name].cellphone && client.avalCellphone) guarantorMap[name].cellphone = client.avalCellphone;
-            if (!guarantorMap[name].guarantorInstance.photoUrl && client.avalPhotoUrl) guarantorMap[name].guarantorInstance.photoUrl = client.avalPhotoUrl;
-            if (!guarantorMap[name].guarantorInstance.facadeUrl && client.avalFacadeUrl) guarantorMap[name].guarantorInstance.facadeUrl = client.avalFacadeUrl;
         }
 
-        // Collect from modern array
         if (client.avales) {
             client.avales.forEach(aval => {
-               if (!aval.name) return;
-               const name = aval.name.trim().toUpperCase();
+               if (!aval?.name) return;
+               const name = normalizePersonName(aval.name);
+               if (!name) return;
                if (!guarantorMap[name]) {
                    guarantorMap[name] = {
-                       name: aval.name.toUpperCase(),
+                       name: aval.name.trim().toUpperCase(),
                        address: aval.address || '',
                        cellphone: aval.cellphone || '',
-                       guarantorInstance: aval,
+                       guarantorInstance: { ...aval },
                        clients: [],
                        activeClientsCount: 0
                    };
                }
                if (!guarantorMap[name].clients.some(c => c.id === client.id)) {
-                guarantorMap[name].clients.push(clientItem);
+                   guarantorMap[name].clients.push(clientItem);
                }
                if (!guarantorMap[name].address && aval.address) guarantorMap[name].address = aval.address;
                if (!guarantorMap[name].cellphone && aval.cellphone) guarantorMap[name].cellphone = aval.cellphone;
@@ -652,9 +618,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
         }
     });
 
-    // Link with own credits (using full client list for overall verification) and resolve photos
     Object.keys(guarantorMap).forEach(name => {
-        const clientFound = data.clients.find(c => c.name.trim().toUpperCase() === name && !c.isArchived);
+        const clientFound = clientsByNormName.get(name);
         if (clientFound) {
             guarantorMap[name].linkedClientId = clientFound.id;
             if (!guarantorMap[name].guarantorInstance.photoUrl && clientFound.clientPhotoUrl) {
@@ -671,7 +636,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
             }
         }
         
-        // Final fallback photo resolution if still missing
         if (!guarantorMap[name].guarantorInstance.photoUrl || !guarantorMap[name].guarantorInstance.facadeUrl) {
             const resolved = resolveAvalPhotos(name, guarantorMap[name].guarantorInstance.facadeUrl, guarantorMap[name].guarantorInstance.photoUrl);
             if (!guarantorMap[name].guarantorInstance.photoUrl && resolved.photoUrl) {
@@ -686,135 +650,156 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
     });
 
     const result = Object.values(guarantorMap);
-    
     if (guarantorsSortOrder === 'DESC') {
         return result.sort((a,b) => (b.activeClientsCount - a.activeClientsCount) || (b.clients.length - a.clients.length));
-    } else {
-        return result.sort((a,b) => (a.activeClientsCount - b.activeClientsCount) || (a.clients.length - b.clients.length));
     }
-  }, [data.clients, data.weeks, filterSupervisorId, filterFinancieraId, filterWeekId, guarantorsSortOrder]);
+    return result.sort((a,b) => (a.activeClientsCount - b.activeClientsCount) || (a.clients.length - b.clients.length));
+  }, [activeTab, data.clients, weeksIndex, clientsByNormName, resolveAvalPhotos, matchesWeekFilter, filterSupervisorId, filterFinancieraId, guarantorsSortOrder]);
 
-  const filteredGuarantors = uniqueGuarantors.filter(g => 
-    g.name.toUpperCase().includes(guarantorSearchTerm.toUpperCase()) ||
-    g.cellphone.includes(guarantorSearchTerm) ||
-    g.address.toUpperCase().includes(guarantorSearchTerm.toUpperCase())
-  );
+  const filteredGuarantors = useMemo(() => {
+    const normSearch = normalizePersonName(guarantorSearchTerm);
+    if (!normSearch) return uniqueGuarantors;
+    return uniqueGuarantors.filter(g => 
+      normalizePersonName(g.name).includes(normSearch) ||
+      (g.cellphone && g.cellphone.includes(guarantorSearchTerm.trim())) ||
+      normalizePersonName(g.address).includes(normSearch)
+    );
+  }, [uniqueGuarantors, guarantorSearchTerm]);
 
-  const totalGuarantorPages = React.useMemo(() => {
+  const totalGuarantorPages = useMemo(() => {
     if (guarantorsPerPage === 'ALL') return 1;
     return Math.ceil(filteredGuarantors.length / (guarantorsPerPage as number));
   }, [filteredGuarantors, guarantorsPerPage]);
 
-  const paginatedGuarantors = React.useMemo(() => {
+  const paginatedGuarantors = useMemo(() => {
     if (guarantorsPerPage === 'ALL') return filteredGuarantors;
     const start = (guarantorsPage - 1) * (guarantorsPerPage as number);
     return filteredGuarantors.slice(start, start + (guarantorsPerPage as number));
   }, [filteredGuarantors, guarantorsPage, guarantorsPerPage]);
 
-  const baseFilteredClients = data.clients.filter(c => {
-      // 1. Filtro por Supervisor
+  // Precompute completion + cycle + renewal status once per client
+  const clientMetaById = useMemo(() => {
+    const map = new Map<string, {
+      completion: CheckClientCompletionResult;
+      cycle: ClientLoanCycle;
+      isRenewal: boolean;
+    }>();
+    const nowTs = Date.now();
+    for (let i = 0; i < data.clients.length; i++) {
+      const c = data.clients[i];
+      const fin = c.financieraId ? financierasById.get(c.financieraId) : undefined;
+      const vStats = visitStatsByClient.get(c.id);
+      map.set(c.id, {
+        completion: checkClientCompleteness(c, fin),
+        cycle: getClientLoanCycleIndexed(c, weeksIndex, nowTs),
+        isRenewal: Boolean(c.isRenewal || vStats?.hasRenewal)
+      });
+    }
+    return map;
+  }, [data.clients, financierasById, visitStatsByClient, weeksIndex]);
+
+  const baseFilteredClients = useMemo(() => {
+    const searchRaw = debouncedClientSearch.trim();
+    const searchNorm = normalizePersonName(searchRaw);
+    const searchUpper = searchRaw.toUpperCase();
+    const searchDigits = searchRaw.replace(/\D/g, '');
+
+    return data.clients.filter(c => {
       if (filterSupervisorId !== 'ALL' && c.supervisorId !== filterSupervisorId) return false;
-      
-      // 2. Filtro por Financiera
       if (filterFinancieraId !== 'ALL' && c.financieraId !== filterFinancieraId) return false;
-      
-      // 3. Filtro por Semana/Ciclo
-      if (filterWeekId === 'ALL') {
-          // Check activity if needed
-      } else if (filterWeekId === 'CURRENT') {
-          const latestActiveWeek = data.weeks
-              .filter(w => w.isActive && w.financieraId === c.financieraId)
-              .sort((a, b) => b.startDate - a.startDate)[0];
-          if (!latestActiveWeek) return false;
-          if (c.weekId) {
-              if (c.weekId !== latestActiveWeek.id) return false;
-          } else {
-              const end = latestActiveWeek.endDate || (latestActiveWeek.startDate + 7 * 24 * 60 * 60 * 1000);
-              if (c.registeredAt < latestActiveWeek.startDate || c.registeredAt > end) return false;
-          }
-      } else {
-          // Filtro por una semana específica
-          if (c.weekId) {
-              if (c.weekId !== filterWeekId) return false;
-          } else {
-              const targetWeek = data.weeks.find(w => w.id === filterWeekId);
-              if (!targetWeek) return false;
-              const end = targetWeek.endDate || (targetWeek.startDate + 7 * 24 * 60 * 60 * 1000);
-              if (c.registeredAt < targetWeek.startDate || c.registeredAt > end) return false;
-          }
+      if (!matchesWeekFilter(c)) return false;
+
+      if (filterClientActivity !== 'ALL') {
+        const meta = clientMetaById.get(c.id);
+        const isActive = meta ? meta.cycle.isActive : getClientLoanCycleIndexed(c, weeksIndex).isActive;
+        if (filterClientActivity === 'ACTIVE' && !isActive) return false;
+        if (filterClientActivity === 'INACTIVE' && isActive) return false;
       }
 
-      // 4. Filtro por Estado de Crédito (13 semanas)
-      if (filterClientActivity !== 'ALL') {
-          const cycle = getClientLoanCycle(c, data.weeks);
-          if (filterClientActivity === 'ACTIVE' && !cycle.isActive) return false;
-          if (filterClientActivity === 'INACTIVE' && cycle.isActive) return false;
+      if (searchNorm || searchUpper) {
+        const nameMatch = searchNorm ? normalizePersonName(c.name).includes(searchNorm) : false;
+        const idMatch = c.id.toUpperCase().includes(searchUpper);
+        const addrMatch = c.address && searchNorm ? normalizePersonName(c.address).includes(searchNorm) : false;
+        const phoneMatch = searchDigits.length >= 4 && c.cellphone ? c.cellphone.replace(/\D/g, '').includes(searchDigits) : false;
+        if (!nameMatch && !idMatch && !addrMatch && !phoneMatch) return false;
       }
 
       return true;
-  }).filter(c => {
-      if (!clientSearchTerm) return true;
-      const search = clientSearchTerm.toLowerCase();
-      return (
-          c.name.toLowerCase().includes(search) ||
-          c.id.toLowerCase().includes(search) ||
-          (c.address && c.address.toLowerCase().includes(search))
-      );
-  });
+    });
+  }, [data.clients, filterSupervisorId, filterFinancieraId, matchesWeekFilter, filterClientActivity, clientMetaById, weeksIndex, debouncedClientSearch]);
 
-  const filteredClients = baseFilteredClients.filter(c => {
-      if (activeCompletionFilters.length === 0) return true;
-      return activeCompletionFilters.every(filter => {
-          if (filter === 'RENEWAL') {
-              return c.isRenewal || data.visits.some(v => v.clientId === c.id && v.isRenewal);
-          }
-          const fin = data.financieras.find(f => f.id === c.financieraId);
-          const isComplete = checkClientCompleteness(c, fin).isComplete;
-          return filter === 'COMPLETE' ? isComplete : !isComplete;
-      });
-  }).sort((a, b) => (b.registeredAt || 0) - (a.registeredAt || 0));
+  const clientKpiStats = useMemo(() => {
+    const totalFiltered = baseFilteredClients.length;
+    let completeFiltered = 0;
+    let renewalsFiltered = 0;
+    for (let i = 0; i < baseFilteredClients.length; i++) {
+      const meta = clientMetaById.get(baseFilteredClients[i].id);
+      if (meta?.completion.isComplete) completeFiltered++;
+      if (meta?.isRenewal) renewalsFiltered++;
+    }
+    return {
+      totalFiltered,
+      completeFiltered,
+      incompleteFiltered: totalFiltered - completeFiltered,
+      renewalsFiltered
+    };
+  }, [baseFilteredClients, clientMetaById]);
 
-  // Pagination for clients
+  const filteredClients = useMemo(() => {
+    const list = activeCompletionFilters.length === 0
+      ? baseFilteredClients.slice()
+      : baseFilteredClients.filter(c => {
+          const meta = clientMetaById.get(c.id);
+          return activeCompletionFilters.every(filter => {
+            if (filter === 'RENEWAL') return Boolean(meta?.isRenewal);
+            return filter === 'COMPLETE' ? Boolean(meta?.completion.isComplete) : !meta?.completion.isComplete;
+          });
+        });
+    return list.sort((a, b) => (b.registeredAt || 0) - (a.registeredAt || 0));
+  }, [baseFilteredClients, activeCompletionFilters, clientMetaById]);
+
   const totalClientPages = Math.ceil(filteredClients.length / clientsPerPage);
-  const paginatedClients = filteredClients.slice(
+  const paginatedClients = useMemo(() => filteredClients.slice(
       (clientsPage - 1) * clientsPerPage,
       clientsPage * clientsPerPage
-  );
+  ), [filteredClients, clientsPage, clientsPerPage]);
   
-  const filteredSupervisors = data.supervisors.filter(sup => {
+  const filteredSupervisors = useMemo(() => {
+    const searchNorm = normalizePersonName(supSearchTerm);
+    const searchRaw = supSearchTerm.trim().toLowerCase();
+    return data.supervisors.filter(sup => {
       if (supFinIdFilter !== 'ALL' && sup.financieraId !== supFinIdFilter) return false;
-      if (supSearchTerm) {
-          const search = supSearchTerm.toLowerCase();
-          return (
-              sup.name.toLowerCase().includes(search) ||
-              sup.id.toLowerCase().includes(search) ||
-              sup.pin.includes(search)
-          );
+      if (searchRaw) {
+        return (
+          normalizePersonName(sup.name).includes(searchNorm) ||
+          sup.id.toLowerCase().includes(searchRaw) ||
+          sup.pin.includes(supSearchTerm.trim())
+        );
       }
       return true;
-  });
+    });
+  }, [data.supervisors, supFinIdFilter, supSearchTerm]);
 
-  const filteredVisits = data.visits.filter(v => {
+  const filteredVisits = useMemo(() => {
+    if (activeTab !== 'map') return [];
+    return data.visits.filter(v => {
       if (filterSupervisorId !== 'ALL' && v.supervisorId !== filterSupervisorId) return false;
-      
-      // Para visitas tambien validamos el ciclo
+      const visitFinId = v.financieraId || supervisorsById.get(v.supervisorId)?.financieraId || '';
+      if (filterFinancieraId !== 'ALL' && visitFinId !== filterFinancieraId) return false;
       if (filterWeekId === 'ALL') return true;
-      
       if (filterWeekId === 'CURRENT') {
-          const latestActiveWeek = data.weeks
-              .filter(w => w.isActive && w.financieraId === (v.financieraId || filterFinancieraId))
-              .sort((a, b) => b.startDate - a.startDate)[0];
-          if (!latestActiveWeek) {
-              const visitWeek = data.weeks.find(w => w.id === v.weekId);
-              return visitWeek ? visitWeek.isActive : false;
-          }
-          return v.weekId === latestActiveWeek.id;
-      } else {
-          return v.weekId === filterWeekId;
+        const latestActiveWeek = visitFinId ? weeksIndex.latestActiveByFin.get(visitFinId) : undefined;
+        if (!latestActiveWeek) {
+          const visitWeek = weeksIndex.byId.get(v.weekId);
+          return visitWeek ? visitWeek.isActive : false;
+        }
+        return v.weekId === latestActiveWeek.id;
       }
-  });
+      return v.weekId === filterWeekId;
+    });
+  }, [activeTab, data.visits, filterSupervisorId, filterFinancieraId, filterWeekId, supervisorsById, weeksIndex]);
 
-  const sortedBatches = [...data.qrBatches].sort((a, b) => b.createdAt - a.createdAt);
+  const sortedBatches = useMemo(() => [...data.qrBatches].sort((a, b) => b.createdAt - a.createdAt), [data.qrBatches]);
 
   useEffect(() => {
     if (data.settings) {
@@ -1406,14 +1391,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
     return reasons;
   };
 
-  // QR Exports
+  // QR Exports (dynamic imports keep AdminPanel initial load lightweight + O(1) clientIdsSet lookup)
   const handleDownloadJPGZip = async (batch: QRCodeBatch) => {
     setIsExporting(true);
     try {
+      const [{ default: JSZip }, { default: QRCode }] = await Promise.all([
+        import('jszip'),
+        import('qrcode'),
+      ]);
       const zip = new JSZip();
       const folder = zip.folder(`Lote_JPG_${batch.id.substring(0,8)}`);
       if (!folder) return;
-      const codesToExport = exportUnusedOnly ? batch.codes.filter(code => !data.clients.some(c => c.id === code)) : batch.codes;
+      const codesToExport = exportUnusedOnly ? batch.codes.filter(code => !clientIdsSet.has(code)) : batch.codes;
       if (codesToExport.length === 0) { alert("No hay códigos."); return; }
       for (const code of codesToExport) {
           const canvas = document.createElement('canvas');
@@ -1422,19 +1411,25 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
           if (blob) folder.file(`${code}.jpg`, blob);
       }
       const content = await zip.generateAsync({ type: "blob" });
+      const blobUrl = URL.createObjectURL(content);
       const link = document.createElement('a');
-      link.href = URL.createObjectURL(content);
+      link.href = blobUrl;
       link.download = `Lote_QR_JPG_${batch.id.substring(0,8)}.zip`;
       link.click();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
     } catch (e) { alert("Error ZIP."); } finally { setIsExporting(false); }
   };
 
   const handleExportPDFBatch = async (batch: QRCodeBatch) => {
     setIsExporting(true);
     try {
+      const [{ jsPDF }, { default: QRCode }] = await Promise.all([
+        import('jspdf'),
+        import('qrcode'),
+      ]);
       const doc = new jsPDF();
       let x = 10, y = 10;
-      const codesToExport = exportUnusedOnly ? batch.codes.filter(code => !data.clients.some(c => c.id === code)) : batch.codes;
+      const codesToExport = exportUnusedOnly ? batch.codes.filter(code => !clientIdsSet.has(code)) : batch.codes;
       if (codesToExport.length === 0) { alert("No hay códigos."); return; }
       for (const code of codesToExport) {
           const qrDataUrl = await QRCode.toDataURL(code);
@@ -1450,14 +1445,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
   };
 
   const handlePrintBatch = async (batch: QRCodeBatch) => {
-    const codesToExport = exportUnusedOnly ? batch.codes.filter(code => !data.clients.some(c => c.id === code)) : batch.codes;
+    const codesToExport = exportUnusedOnly ? batch.codes.filter(code => !clientIdsSet.has(code)) : batch.codes;
     if (codesToExport.length === 0) { alert("No hay códigos."); return; }
+    const { default: QRCode } = await import('qrcode');
     const printWindow = window.open('', '_blank');
     if (!printWindow) return;
     let html = `<html><head><style>body{display:flex;flex-wrap:wrap;gap:20px;font-family:sans-serif}.q{border:1px solid #eee;padding:10px;text-align:center;width:150px}img{width:130px;height:130px}p{margin:5px;font-weight:bold}</style></head><body>`;
     for (const code of codesToExport) {
       const qrDataUrl = await QRCode.toDataURL(code);
-      html += `<div class="q"><img src="${qrDataUrl}" /><p>${code}</p></div>`;
+      const safeCode = code.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      html += `<div class="q"><img src="${qrDataUrl}" /><p>${safeCode}</p></div>`;
     }
     html += `</body></html>`;
     printWindow.document.write(html); printWindow.document.close(); printWindow.focus();
@@ -1504,7 +1501,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
            }
         }
 
-        // 3. Generar Canvas desde el clon procesado
+        // 3. Generar Canvas desde el clon procesado (dynamic imports)
+        const [{ default: html2canvas }, { jsPDF }] = await Promise.all([
+            import('html2canvas'),
+            import('jspdf'),
+        ]);
         const canvas = await html2canvas(clone, {
             useCORS: true, 
             scale: 2, 
@@ -1539,9 +1540,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
     }
   };
 
-  const handleExportClientsPDF = () => {
+  const handleExportClientsPDF = async () => {
     setIsExporting(true);
     try {
+        const { jsPDF } = await import('jspdf');
         const doc = new jsPDF();
         let y = 20;
         
@@ -1555,7 +1557,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
         y += 6;
         
         if (filterSupervisorId !== 'ALL') {
-            const supName = data.supervisors.find(s => s.id === filterSupervisorId)?.name || 'Desconocido';
+            const supName = supervisorsById.get(filterSupervisorId)?.name || 'Desconocido';
             doc.text(`Supervisora: ${supName}`, 105, y, { align: "center" });
             y += 10;
         } else {
@@ -1576,7 +1578,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
                 y = 20;
             }
 
-            const supervisorName = data.supervisors.find(s => s.id === client.supervisorId)?.name || 'N/A';
+            const supervisorName = supervisorsById.get(client.supervisorId)?.name || 'N/A';
             
             const d = new Date(client.registeredAt);
             const day = d.getDate().toString().padStart(2, '0');
@@ -1646,7 +1648,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
 
         let filterName = "Todos-Sup";
         if (filterSupervisorId !== 'ALL') {
-            const sup = data.supervisors.find(s => s.id === filterSupervisorId);
+            const sup = supervisorsById.get(filterSupervisorId);
             if (sup) {
                 filterName = sup.name.toUpperCase().replace(/\s+/g, '-');
             }
@@ -1662,7 +1664,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
   };
 
   const getWeekName = (weekId: string) => {
-    const w = data.weeks.find(wk => wk.id === weekId);
+    const w = weeksIndex.byId.get(weekId);
     return w ? w.name : 'Semana Desconocida';
   };
 
@@ -2252,10 +2254,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
                 </div>
 
                 {(() => {
-                    const totalFiltered = baseFilteredClients.length;
-                    const completeFiltered = baseFilteredClients.filter(c => checkClientCompleteness(c, data.financieras.find(f => f.id === c.financieraId)).isComplete).length;
-                    const incompleteFiltered = totalFiltered - completeFiltered;
-                    const renewalsFiltered = baseFilteredClients.filter(c => c.isRenewal || data.visits.some(v => v.clientId === c.id && v.isRenewal)).length;
+                    const { totalFiltered, completeFiltered, incompleteFiltered, renewalsFiltered } = clientKpiStats;
 
                     const toggleFilter = (filter: 'COMPLETE' | 'INCOMPLETE' | 'RENEWAL') => {
                         setActiveCompletionFilters(prev => {
@@ -2355,45 +2354,75 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
                 })()}
 
                 <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 mb-6">
-                    <div className="relative w-full md:w-96 flex gap-2">
-                        <div className="relative flex-1">
-                            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
-                            <input 
-                                type="text"
-                                placeholder="BUSCAR POR NOMBRE, ID O DIRECCIÓN..."
-                                value={clientSearchTerm}
-                                onChange={(e) => setClientSearchTerm(e.target.value)}
-                                className="w-full pl-10 pr-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold uppercase focus:ring-2 focus:ring-indigo-500 outline-none transition-all"
-                            />
-                        </div>
-                        {clientSearchTerm.length >= 3 && (
-                            <button 
-                                disabled={isSearchingGlobal}
-                                onClick={async () => {
-                                    setIsSearchingGlobal(true);
-                                    try {
-                                        // 1. Intentar como ID (Exacto)
-                                        const foundById = await onFetchClient(clientSearchTerm.toUpperCase());
-                                        
-                                        // 2. Buscar por nombre (Prefijo)
-                                        const foundByName = await onSearchClientsByName(clientSearchTerm);
-                                        
-                                        if (!foundById && foundByName.length === 0) {
-                                            alert("No se encontraron coincidencias en la base de datos global.");
-                                        } else {
-                                            const total = (foundById ? 1 : 0) + foundByName.length;
-                                            alert(`${total} cliente(s) cargado(s) desde el servidor.`);
+                    <div className="relative w-full md:w-[28rem] flex flex-col gap-1.5">
+                        <div className="flex gap-2">
+                            <div className="relative flex-1">
+                                <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                                <input 
+                                    type="text"
+                                    placeholder="BUSCAR POR NOMBRE, ID, TEL O DIRECCIÓN..."
+                                    value={clientSearchTerm}
+                                    onChange={(e) => {
+                                        setClientSearchTerm(e.target.value);
+                                        if (globalSearchStatus) setGlobalSearchStatus(null);
+                                    }}
+                                    onKeyDown={async (e) => {
+                                        if (e.key === 'Enter' && clientSearchTerm.trim().length >= 3 && !isSearchingGlobal) {
+                                            e.preventDefault();
+                                            const term = clientSearchTerm.trim();
+                                            setDebouncedClientSearch(term);
+                                            setIsSearchingGlobal(true);
+                                            setGlobalSearchStatus(null);
+                                            try {
+                                                const found = await onSearchClientsByName(term);
+                                                if (found.length === 0) {
+                                                    setGlobalSearchStatus('Sin coincidencias en el servidor.');
+                                                } else {
+                                                    // Ensure found historical records are immediately visible
+                                                    if (filterWeekId !== 'ALL') setFilterWeekId('ALL');
+                                                    if (filterClientActivity !== 'ALL') setFilterClientActivity('ALL');
+                                                    setGlobalSearchStatus(`${found.length} coincidencia(s) encontrada(s) en el servidor (mostrando todas las semanas).`);
+                                                }
+                                            } finally {
+                                                setIsSearchingGlobal(false);
+                                            }
                                         }
-                                    } finally {
-                                        setIsSearchingGlobal(false);
-                                    }
-                                }}
-                                className={`bg-indigo-100 text-indigo-700 px-4 py-2.5 rounded-xl text-[10px] font-black uppercase hover:bg-indigo-200 transition-all flex items-center gap-2 whitespace-nowrap ${isSearchingGlobal ? 'opacity-50 cursor-not-allowed' : ''}`}
-                                title="Buscar en toda la base de datos"
-                            >
-                                {isSearchingGlobal ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />} 
-                                {isSearchingGlobal ? 'BUSCANDO...' : 'BUSCAR GLOBAL'}
-                            </button>
+                                    }}
+                                    className="w-full pl-10 pr-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold uppercase focus:ring-2 focus:ring-indigo-500 outline-none transition-all"
+                                />
+                            </div>
+                            {clientSearchTerm.trim().length >= 3 && (
+                                <button 
+                                    disabled={isSearchingGlobal}
+                                    onClick={async () => {
+                                        const term = clientSearchTerm.trim();
+                                        setDebouncedClientSearch(term);
+                                        setIsSearchingGlobal(true);
+                                        setGlobalSearchStatus(null);
+                                        try {
+                                            const found = await onSearchClientsByName(term);
+                                            if (found.length === 0) {
+                                                setGlobalSearchStatus('Sin coincidencias en el servidor.');
+                                            } else {
+                                                // Switch week/activity filters to ALL so historical results aren't silently hidden
+                                                if (filterWeekId !== 'ALL') setFilterWeekId('ALL');
+                                                if (filterClientActivity !== 'ALL') setFilterClientActivity('ALL');
+                                                setGlobalSearchStatus(`${found.length} coincidencia(s) encontrada(s) en el servidor (mostrando todas las semanas).`);
+                                            }
+                                        } finally {
+                                            setIsSearchingGlobal(false);
+                                        }
+                                    }}
+                                    className={`bg-indigo-100 text-indigo-700 px-4 py-2.5 rounded-xl text-[10px] font-black uppercase hover:bg-indigo-200 transition-all flex items-center gap-2 whitespace-nowrap ${isSearchingGlobal ? 'opacity-50 cursor-not-allowed' : ''}`}
+                                    title="Buscar en toda la base de datos"
+                                >
+                                    {isSearchingGlobal ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />} 
+                                    {isSearchingGlobal ? 'BUSCANDO...' : 'BUSCAR GLOBAL'}
+                                </button>
+                            )}
+                        </div>
+                        {globalSearchStatus && (
+                            <p className="text-[10px] font-bold text-indigo-600 px-1 uppercase tracking-wide">{globalSearchStatus}</p>
                         )}
                     </div>
                     {selectedClientIds.size > 0 && (
@@ -2458,20 +2487,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
                         <tbody className="text-sm">
                             {paginatedClients.map((client, index) => {
                                 const realIndex = (clientsPage - 1) * clientsPerPage + index + 1;
-                                const financiera = data.financieras.find(f => f.id === client.financieraId);
-                                const completion = checkClientCompleteness(client, financiera);
+                                const financiera = client.financieraId ? financierasById.get(client.financieraId) : undefined;
+                                const finName = financiera?.name || 'S/F';
+                                const rowMeta = clientMetaById.get(client.id);
+                                const completion = rowMeta ? rowMeta.completion : checkClientCompleteness(client, financiera);
+                                const cycle = rowMeta ? rowMeta.cycle : getClientLoanCycleIndexed(client, weeksIndex);
                                 
-                                const currentSupervisor = data.supervisors.find(s => s.id === client.supervisorId);
+                                const currentSupervisor = supervisorsById.get(client.supervisorId);
                                 const currentSupervisorName = currentSupervisor ? currentSupervisor.name.split(' ')[0].toUpperCase() : 'SIN ASIGNAR';
                                 const regSupervisor = (client.registeredBySupervisorId && client.registeredBySupervisorId !== client.supervisorId)
-                                    ? data.supervisors.find(s => s.id === client.registeredBySupervisorId)
+                                    ? supervisorsById.get(client.registeredBySupervisorId)
                                     : null;
                                 
-                                // Calcular la última visita real
-                                const clientVisits = data.visits.filter(v => v.clientId === client.id);
-                                const lastVisit = clientVisits.length > 0 
-                                    ? clientVisits.reduce((latest, current) => current.timestamp > latest.timestamp ? current : latest) 
-                                    : null;
+                                // O(1) lookup de la última visita real
+                                const lastVisit = visitStatsByClient.get(client.id)?.lastVisit || null;
 
                                 return (
                                     <tr 
@@ -2503,7 +2532,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
                                                 <div className="flex flex-col">
                                                     <span className="flex items-center gap-2">
                                                         {client.name} 
-                                                        <span className="text-[9px] font-black text-indigo-400">({data.financieras.find(f => f.id === client.financieraId)?.name || 'S/F'})</span>
+                                                        <span className="text-[9px] font-black text-indigo-400">({finName})</span>
                                                     </span>
                                                     {client.isArchived && (
                                                         <span className="px-2 py-0.5 bg-red-100 text-red-600 text-[9px] rounded-full border border-red-200 inline-flex items-center gap-1 w-fit">
@@ -2514,7 +2543,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
                                             </div>
                                         </td>
                                         <td className="py-4 px-4 font-bold text-indigo-600 text-[10px] uppercase">
-                                            {data.financieras.find(f => f.id === client.financieraId)?.name || 'SIN ASIGNAR'}
+                                            {financiera?.name || 'SIN ASIGNAR'}
                                         </td>
                                         <td className="py-4 px-4 font-black text-slate-600 text-[10px] uppercase">
                                             <div className="text-slate-800 font-black">{currentSupervisorName}</div>
@@ -2532,19 +2561,19 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
                                                 {lastVisit ? (
                                                     <div className="flex flex-col items-center">
                                                         <span className="text-slate-700 bg-slate-100 px-2.5 py-1 rounded-lg text-[10px] mobile:text-[11px] font-black tracking-tight uppercase whitespace-nowrap">
-                                                            {new Date(lastVisit.timestamp).toLocaleDateString('es-MX', { day: '2-digit', month: 'short', year: 'numeric' }).toUpperCase()}
+                                                            {shortDateFormatter.format(lastVisit.timestamp).toUpperCase()}
                                                         </span>
                                                         <span className="text-[9px] text-slate-400 font-bold tracking-tight mt-0.5 uppercase whitespace-nowrap">
-                                                            {new Date(lastVisit.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                                                            {shortTimeFormatter.format(lastVisit.timestamp)}
                                                         </span>
                                                     </div>
                                                 ) : client.registeredAt ? (
                                                     <div className="flex flex-col items-center" title="Solo registro, sin visitas consecutivas aún">
                                                         <span className="text-indigo-700 bg-indigo-50 px-2.5 py-1 rounded-lg text-[10px] mobile:text-[11px] font-black tracking-tight uppercase whitespace-nowrap border border-indigo-100">
-                                                            {new Date(client.registeredAt).toLocaleDateString('es-MX', { day: '2-digit', month: 'short', year: 'numeric' }).toUpperCase()}
+                                                            {shortDateFormatter.format(client.registeredAt).toUpperCase()}
                                                         </span>
                                                         <span className="text-[9px] text-indigo-500 font-extrabold tracking-tight mt-0.5 uppercase whitespace-nowrap">
-                                                            REGISTRO INITIAL
+                                                            REGISTRO INICIAL
                                                         </span>
                                                     </div>
                                                 ) : (
@@ -2556,7 +2585,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
                                         {/* NUEVA COLUMNA AVAL */}
                                         <td className="py-4 px-4 text-center">
                                             <div className="flex justify-center">
-                                                {client.avalFacadeUrl || client.avalVisitTimestamp ? (
+                                                {hasAnyVerifiedAval(client) ? (
                                                     <div className="p-1 bg-green-100 rounded-full" title="Aval Verificado">
                                                         <CheckCircle className="w-4 h-4 text-green-600" />
                                                     </div>
@@ -2569,20 +2598,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
                                         </td>
                                         <td className="py-4 px-4 text-center">
                                             <div className="flex flex-col items-center gap-1 group relative">
-                                                {(() => {
-                                                    const cycle = getClientLoanCycle(client, data.weeks);
-                                                    return cycle.isActive ? (
-                                                        <span className="px-2 py-0.5 bg-emerald-100 text-emerald-800 text-[9px] font-black uppercase rounded-lg border border-emerald-200 shadow-xs flex items-center gap-1">
-                                                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                                                            {cycle.cycleLabel}
-                                                        </span>
-                                                    ) : (
-                                                        <span className="px-2 py-0.5 bg-slate-100 text-slate-600 text-[9px] font-black uppercase rounded-lg border border-slate-200 shadow-xs flex items-center gap-1">
-                                                            <Clock className="w-2.5 h-2.5 text-slate-400" />
-                                                            {cycle.cycleLabel}
-                                                        </span>
-                                                    );
-                                                })()}
+                                                {cycle.isActive ? (
+                                                    <span className="px-2 py-0.5 bg-emerald-100 text-emerald-800 text-[9px] font-black uppercase rounded-lg border border-emerald-200 shadow-xs flex items-center gap-1">
+                                                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                                                        {cycle.cycleLabel}
+                                                    </span>
+                                                ) : (
+                                                    <span className="px-2 py-0.5 bg-slate-100 text-slate-600 text-[9px] font-black uppercase rounded-lg border border-slate-200 shadow-xs flex items-center gap-1">
+                                                        <Clock className="w-2.5 h-2.5 text-slate-400" />
+                                                        {cycle.cycleLabel}
+                                                    </span>
+                                                )}
                                                 {client.isManuallyApproved ? (
                                                     <span className="px-2 py-0.5 bg-emerald-100 text-emerald-800 text-[9px] font-black uppercase rounded-lg border border-emerald-200 shadow-xs flex items-center gap-1" title={client.manuallyApprovedBy ? `Autorizado manualmente por ${client.manuallyApprovedBy}` : 'Autorizado manualmente'}>
                                                         <ShieldCheck className="w-2.5 h-2.5 text-emerald-600" /> AUTORIZADO
@@ -3145,7 +3171,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
                         <select value={filterSupervisorId} onChange={(e) => setFilterSupervisorId(e.target.value)} className="flex-1 sm:w-40 p-2 border border-slate-200 bg-white text-slate-900 text-[10px] font-black uppercase rounded-lg outline-none focus:ring-2 focus:ring-indigo-500 shadow-sm">
                             <option value="ALL">TODOS LOS SUP</option>
                             {filteredSupervisorsForDropdown.map(s => {
-                                const fin = data.financieras.find(f => f.id === s.financieraId);
+                                const fin = s.financieraId ? financierasById.get(s.financieraId) : undefined;
                                 return <option key={s.id} value={s.id}>{s.name} ({fin?.name || 'S/F'})</option>;
                             })}
                         </select>
@@ -3153,14 +3179,21 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
                             <option value="ALL">TODAS LAS SEMANAS</option>
                             <option value="CURRENT">SEMANA ACTUAL</option>
                             {filteredWeeksForDropdown.map(w => {
-                                const fin = data.financieras.find(f => f.id === w.financieraId);
+                                const fin = w.financieraId ? financierasById.get(w.financieraId) : undefined;
                                 return <option key={w.id} value={w.id}>{w.name} ({fin?.name || 'S/F'})</option>;
                             })}
                         </select>
                     </div>
                 </div>
                 <div className={`${isMapFullScreen ? 'fixed inset-0 z-[200] rounded-none h-screen bg-white' : 'h-[600px] rounded-xl'} shadow-inner relative overflow-hidden border border-slate-200 transition-all`}>
-                    <VisitsMap clients={filteredClients} visits={filteredVisits} supervisors={data.supervisors} financieras={data.financieras} onClientClick={setSelectedClientForDetails} />
+                    <Suspense fallback={
+                        <div className="h-full flex flex-col items-center justify-center bg-slate-50">
+                            <Loader2 className="w-8 h-8 text-indigo-600 animate-spin mb-2" />
+                            <p className="text-[10px] font-black uppercase tracking-widest text-slate-400">Cargando mapa...</p>
+                        </div>
+                    }>
+                        <VisitsMap clients={filteredClients} visits={filteredVisits} supervisors={data.supervisors} financieras={data.financieras} onClientClick={setSelectedClientForDetails} />
+                    </Suspense>
                 </div>
             </div>
         )}
@@ -3201,8 +3234,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
 
                  <div className="space-y-4">
                     {sortedBatches.map(batch => {
-                        const usedCodes = batch.codes.filter(code => data.clients.some(c => c.id === code));
-                        const availableCount = batch.codes.length - usedCodes.length;
                         const isExpanded = expandedBatchId === batch.id;
                         return (
                             <div key={batch.id} className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden transition-all">
@@ -3214,7 +3245,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
                                                 <div className="flex items-center gap-2">
                                                     <p className="text-[9px] text-slate-400 font-bold uppercase">{new Date(batch.createdAt).toLocaleString()}</p>
                                                     {batch.financieraId && (
-                                                        <span className="px-1.5 py-0.5 bg-indigo-100 text-indigo-600 rounded text-[8px] font-bold uppercase">{data.financieras.find(f => f.id === batch.financieraId)?.name || 'FINANCIERA'}</span>
+                                                        <span className="px-1.5 py-0.5 bg-indigo-100 text-indigo-600 rounded text-[8px] font-bold uppercase">{financierasById.get(batch.financieraId)?.name || 'FINANCIERA'}</span>
                                                     )}
                                                 </div>
                                             </div>
@@ -3483,16 +3514,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
                                                                     type="file" 
                                                                     accept="image/*" 
                                                                     className="hidden" 
-                                                                    onChange={(e) => {
+                                                                    onChange={async (e) => {
                                                                         const file = e.target.files?.[0];
-                                                                        if (file) {
-                                                                            const reader = new FileReader();
-                                                                            reader.onload = () => {
-                                                                                if (typeof reader.result === 'string') {
-                                                                                    setAvalRouteBgUrl(reader.result);
-                                                                                }
-                                                                            };
-                                                                            reader.readAsDataURL(file);
+                                                                        if (!file) return;
+                                                                        try {
+                                                                            const compressed = await compressImageForSettings(file);
+                                                                            const storageRef = ref(storage, `settings/aval-route-bg-${Date.now()}.jpg`);
+                                                                            await uploadBytes(storageRef, compressed, { contentType: 'image/jpeg' });
+                                                                            const downloadUrl = await getDownloadURL(storageRef);
+                                                                            setAvalRouteBgUrl(downloadUrl);
+                                                                        } catch (err) {
+                                                                            console.error('Error subiendo imagen de fondo:', err);
+                                                                            alert('No se pudo subir la imagen de fondo.');
                                                                         }
                                                                     }} 
                                                                 />
@@ -5858,7 +5891,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
                             <span className="text-[10px] text-slate-500 uppercase">({new Date(newest.registeredAt || 0).toLocaleDateString('es-MX')})</span>
                           </div>
                           <div className="text-[10px] font-bold text-emerald-700">
-                            {data.visits.filter(v => v.clientId === newest.id).length} visitas
+                            {visitStatsByClient.get(newest.id)?.count || 0} visitas
                           </div>
                         </div>
 
@@ -5872,7 +5905,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
                             </div>
                             <div className="flex items-center gap-3">
                               <span className="text-[10px] font-bold text-slate-500">
-                                {data.visits.filter(v => v.clientId === old.id).length} visitas previas
+                                {visitStatsByClient.get(old.id)?.count || 0} visitas previas
                               </span>
                               {props.onMergeClients && (
                                 <button

@@ -21,7 +21,7 @@ export const db = initializeFirestore(app, {
     tabManager: persistentMultipleTabManager()
   }),
   ignoreUndefinedProperties: true,
-  experimentalForceLongPolling: true,
+  experimentalAutoDetectLongPolling: true,
 });
 
 export const auth = getAuth(app);

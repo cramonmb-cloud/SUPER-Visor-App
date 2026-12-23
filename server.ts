@@ -48,11 +48,27 @@ async function startServer() {
   app.use(compression());
   app.use(express.json());
 
+  // In-memory API key cache (60s TTL) to avoid querying + writing Firestore on every request
+  const apiKeyCache = new Map<string, { data: any; expiresAt: number; lastWrittenAt: number }>();
+  const API_KEY_TTL_MS = 60_000;
+
   // API Authentication Middleware
   const apiKeyMiddleware = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
       try {
           const key = req.header('X-API-KEY') || req.query.apiKey as string;
           if (!key) return res.status(401).json({ error: 'Falta X-API-KEY header o apiKey query param' });
+
+          const now = Date.now();
+          const cached = apiKeyCache.get(key);
+          if (cached && cached.expiresAt > now) {
+              (req as any).apiKey = cached.data;
+              if (now - cached.lastWrittenAt > API_KEY_TTL_MS) {
+                  cached.lastWrittenAt = now;
+                  updateDoc(doc(db, 'api_keys', cached.data.id), { lastUsedAt: now }).catch(e => console.error("Error updating lastUsedAt:", e));
+              }
+              next();
+              return;
+          }
 
           const keysCol = collection(db, 'api_keys');
           const q = query(keysCol, where('key', '==', key), where('active', '==', true), limit(1));
@@ -61,11 +77,12 @@ async function startServer() {
           if (keySnap.empty) return res.status(403).json({ error: 'API KEY inválida o inactiva' });
 
           const keyDoc = keySnap.docs[0];
-          const keyData = keyDoc.data();
-          (req as any).apiKey = { id: keyDoc.id, ...keyData };
+          const apiKeyObj = { id: keyDoc.id, ...keyDoc.data() };
+          apiKeyCache.set(key, { data: apiKeyObj, expiresAt: now + API_KEY_TTL_MS, lastWrittenAt: now });
+          (req as any).apiKey = apiKeyObj;
 
-          // Update last used (non-blocking)
-          updateDoc(doc(db, 'api_keys', keyDoc.id), { lastUsedAt: Date.now() }).catch(e => console.error("Error updating lastUsedAt:", e));
+          // Update last used at most once per TTL window (non-blocking)
+          updateDoc(doc(db, 'api_keys', keyDoc.id), { lastUsedAt: now }).catch(e => console.error("Error updating lastUsedAt:", e));
           
           next();
       } catch (error) {
@@ -80,7 +97,7 @@ async function startServer() {
           const keyData = (req as any).apiKey;
           const weekId = req.query.weekId as string;
 
-          if (!keyData.permissions.includes('read:clients')) {
+          if (!Array.isArray(keyData.permissions) || !keyData.permissions.includes('read:clients')) {
               return res.status(403).json({ error: 'Permisos insuficientes: read:clients requerido' });
           }
 
@@ -89,43 +106,22 @@ async function startServer() {
           }
 
           // Firestore 'in' limitation: max 30 items
-          const chunks = [];
+          const chunks: string[][] = [];
           const ids = keyData.assignedFinancieraIds;
           for (let i = 0; i < ids.length; i += 30) {
               chunks.push(ids.slice(i, i + 30));
           }
 
-          let allClients: any[] = [];
           const clientsCol = collection(db, 'clients');
-
-          for (const chunk of chunks) {
-              let q;
-              if (weekId) {
-                  if (weekId.startsWith('W-')) {
-                      const parts = weekId.split('-');
-                      if (parts.length >= 3) {
-                          const start = parseInt(parts[1]);
-                          const end = parseInt(parts[2]);
-                          // Range filter by registration time
-                          q = query(clientsCol, 
-                              where('financieraId', 'in', chunk), 
-                              where('registeredAt', '>=', start), 
-                              where('registeredAt', '<=', end)
-                          );
-                      } else {
-                          q = query(clientsCol, where('financieraId', 'in', chunk), where('weekId', '==', weekId));
-                      }
-                  } else {
-                      q = query(clientsCol, where('financieraId', 'in', chunk), where('weekId', '==', weekId));
-                  }
-              } else {
-                  q = query(clientsCol, where('financieraId', 'in', chunk), orderBy('registeredAt', 'desc'), limit(200));
-              }
-
+          const chunkResults = await Promise.all(chunks.map(async (chunk) => {
+              const q = weekId
+                  ? query(clientsCol, where('financieraId', 'in', chunk), where('weekId', '==', weekId))
+                  : query(clientsCol, where('financieraId', 'in', chunk), orderBy('registeredAt', 'desc'), limit(200));
               const snap = await getDocs(q);
-              const clients = snap.docs.map(d => ({ id: d.id, ...(d.data() as any) }));
-              allClients = [...allClients, ...clients];
-          }
+              return snap.docs.map(d => ({ id: d.id, ...(d.data() as any) }));
+          }));
+
+          let allClients: any[] = chunkResults.flat();
 
           // Sort if we combined multiple chunks
           if (chunks.length > 1 && !weekId) {
@@ -146,7 +142,7 @@ async function startServer() {
   app.get("/api/v1/weeks", apiKeyMiddleware, async (req, res) => {
       try {
           const keyData = (req as any).apiKey;
-          if (!keyData.permissions.includes('read:weeks')) {
+          if (!Array.isArray(keyData.permissions) || !keyData.permissions.includes('read:weeks')) {
               return res.status(403).json({ error: 'Permisos insuficientes: read:weeks requerido' });
           }
 
@@ -154,21 +150,19 @@ async function startServer() {
               return res.json([]);
           }
 
-          const chunks = [];
+          const chunks: string[][] = [];
           const ids = keyData.assignedFinancieraIds;
           for (let i = 0; i < ids.length; i += 30) {
               chunks.push(ids.slice(i, i + 30));
           }
 
-          let allWeeks: any[] = [];
           const weeksCol = collection(db, 'weeks');
-
-          for (const chunk of chunks) {
+          const chunkResults = await Promise.all(chunks.map(async (chunk) => {
               const q = query(weeksCol, where('financieraId', 'in', chunk), orderBy('startDate', 'desc'), limit(100));
               const snap = await getDocs(q);
-              const weeks = snap.docs.map(d => ({ id: d.id, ...(d.data() as any) }));
-              allWeeks = [...allWeeks, ...weeks];
-          }
+              return snap.docs.map(d => ({ id: d.id, ...(d.data() as any) }));
+          }));
+          let allWeeks: any[] = chunkResults.flat();
 
           if (chunks.length > 1) {
               allWeeks.sort((a, b: any) => (b.startDate || 0) - (a.startDate || 0));
@@ -185,7 +179,7 @@ async function startServer() {
   app.get("/api/v1/visits", apiKeyMiddleware, async (req, res) => {
       try {
           const keyData = (req as any).apiKey;
-          if (!keyData.permissions.includes('read:visits')) {
+          if (!Array.isArray(keyData.permissions) || !keyData.permissions.includes('read:visits')) {
               return res.status(403).json({ error: 'Permisos insuficientes: read:visits requerido' });
           }
 
@@ -195,44 +189,23 @@ async function startServer() {
               return res.json([]);
           }
 
-          const chunks = [];
+          const chunks: string[][] = [];
           const ids = keyData.assignedFinancieraIds;
           for (let i = 0; i < ids.length; i += 30) {
               chunks.push(ids.slice(i, i + 30));
           }
 
-          let allVisits: any[] = [];
           const visitsCol = collection(db, 'visits');
-
-          for (const chunk of chunks) {
-              let q;
-              if (weekId) {
-                  if (weekId.startsWith('W-')) {
-                      const parts = weekId.split('-');
-                      if (parts.length >= 3) {
-                          const start = parseInt(parts[1]);
-                          const end = parseInt(parts[2]);
-                          q = query(visitsCol, 
-                              where('financieraId', 'in', chunk), 
-                              where('timestamp', '>=', start), 
-                              where('timestamp', '<=', end)
-                          );
-                      } else {
-                          q = query(visitsCol, where('financieraId', 'in', chunk), where('weekId', '==', weekId));
-                      }
-                  } else {
-                      q = query(visitsCol, where('financieraId', 'in', chunk), where('weekId', '==', weekId));
-                  }
-              } else {
-                  q = query(visitsCol, where('financieraId', 'in', chunk), orderBy('timestamp', 'desc'), limit(200));
-              }
-              
+          const chunkResults = await Promise.all(chunks.map(async (chunk) => {
+              const q = weekId
+                  ? query(visitsCol, where('financieraId', 'in', chunk), where('weekId', '==', weekId))
+                  : query(visitsCol, where('financieraId', 'in', chunk), orderBy('timestamp', 'desc'), limit(200));
               const snap = await getDocs(q);
-              const visits = snap.docs.map(d => ({ id: d.id, ...(d.data() as any) }));
-              allVisits = [...allVisits, ...visits];
-          }
+              return snap.docs.map(d => ({ id: d.id, ...(d.data() as any) }));
+          }));
+          let allVisits: any[] = chunkResults.flat();
 
-          if (chunks.length > 1) {
+          if (chunks.length > 1 && !weekId) {
               allVisits.sort((a, b: any) => (b.timestamp || 0) - (a.timestamp || 0));
               allVisits = allVisits.slice(0, 200);
           }

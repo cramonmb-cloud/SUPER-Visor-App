@@ -129,6 +129,8 @@ export interface Client {
   isManuallyApproved?: boolean; // NEW: Manually authorized as complete by Admin or Viewer
   manuallyApprovedBy?: string; // NEW: Who authorized the client
   manuallyApprovedAt?: number; // NEW: Timestamp when authorization happened
+  nameNormalized?: string; // Normalized accent-free uppercase name for fast search
+  searchTokens?: string[]; // Indexed tokens for fast server-side array-contains search
 }
 
 export interface WorkWeek {
@@ -145,6 +147,7 @@ export interface Visit {
   id: string;
   clientId: string;
   supervisorId: string;
+  financieraId?: string; // Link to Financiera for API queries
   weekId: string; // NEW: Links visit to a specific WorkWeek
   timestamp: number;
   latitude: number;

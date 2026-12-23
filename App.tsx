@@ -1,12 +1,17 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback, Suspense } from 'react';
 import { Loader2, RefreshCw, Trash2, RotateCcw, X } from 'lucide-react';
 import { VERSION } from './version';
 import { Layout } from './components/Layout';
 import { PinPad } from './components/PinPad';
-import { AdminPanel } from './components/AdminPanel';
-import { SupervisorPanel } from './components/SupervisorPanel';
 import { AppState, UserRole, Supervisor, Client, Visit, QRCodeBatch, SystemSettings, SystemUser, RegistrationRules, WorkWeek, DeviceMetadata, Financiera, GuarantorRange, Guarantor, ApiKey, ApiPermission, Guarantee } from './types';
-import { ADMIN_PIN, SUPER_ADMIN_NAME } from './constants';
+import { ADMIN_PIN, SUPER_ADMIN_NAME, normalizePersonName, buildSearchTokens } from './constants';
+
+const AdminPanel = React.lazy(() =>
+  import('./components/AdminPanel').then((m) => ({ default: m.AdminPanel }))
+);
+const SupervisorPanel = React.lazy(() =>
+  import('./components/SupervisorPanel').then((m) => ({ default: m.SupervisorPanel }))
+);
 import { db, auth } from './services/firebase';
 import { signInAnonymously, onAuthStateChanged } from 'firebase/auth';
 import { getDeviceMetadata } from './services/deviceService';
@@ -20,7 +25,6 @@ import {
   query, 
   orderBy,
   updateDoc,
-  arrayUnion,
   getDoc,
   getDocs,
   where,
@@ -110,11 +114,23 @@ const commitBatchOperations = async (
 
 const App: React.FC = () => {
   const [loading, setLoading] = useState(true);
-  const [syncCount, setSyncCount] = useState(0); // Para trackear que recibimos datos reales
+  const [coreReady, setCoreReady] = useState({ settings: false, weeks: false });
   const [appState, setAppState] = useState<AppState>(INITIAL_STATE);
+  // Separate on-demand fetched clients so onSnapshot replacements NEVER erase search hits
+  const [fetchedClients, setFetchedClients] = useState<Record<string, Client>>({});
+  // Separate supervisor-owned vs financiera streams so a supervisor ALWAYS receives 100% of her clients
+  const [ownSupClients, setOwnSupClients] = useState<Client[] | null>(null);
+  const [finStreamClients, setFinStreamClients] = useState<Client[]>([]);
   const [currentUser, setCurrentUser] = useState<CurrentUserContext | null>(null);
   const [showFooterModal, setShowFooterModal] = useState(false);
   const [isUpdatingApp, setIsUpdatingApp] = useState(false);
+  const manifestUrlRef = useRef<string | null>(null);
+
+  const currentUserRole = currentUser?.role;
+  const currentUserId = currentUser?.data?.id || '';
+  const currentUserFinId = currentUser?.role === UserRole.SUPERVISOR
+    ? ((currentUser.data as Supervisor)?.financieraId || '')
+    : '';
 
   // MÓDULO DE ACTUALIZACIÓN OBLIGATORIA (Mantenimiento)
   const forceUpdateTimestamp = appState.settings?.forceUpdateTimestamp;
@@ -167,58 +183,86 @@ const App: React.FC = () => {
           icons: logoUrl ? [{ src: logoUrl, sizes: "512x512", type: "image/png", purpose: "any maskable" }] : []
       };
       const linkManifest = document.querySelector("link[rel='manifest']") as HTMLLinkElement;
-      if (linkManifest) linkManifest.href = URL.createObjectURL(new Blob([JSON.stringify(manifest)], {type: 'application/json'}));
-  }, [appState.settings]);
+      if (linkManifest) {
+          if (manifestUrlRef.current) {
+              URL.revokeObjectURL(manifestUrlRef.current);
+          }
+          const nextUrl = URL.createObjectURL(new Blob([JSON.stringify(manifest)], {type: 'application/json'}));
+          manifestUrlRef.current = nextUrl;
+          linkManifest.href = nextUrl;
+      }
+  }, [appState.settings.appName, appState.settings.logoUrl, appState.settings.versionColor]);
+
+  useEffect(() => {
+      return () => {
+          if (manifestUrlRef.current) URL.revokeObjectURL(manifestUrlRef.current);
+      };
+  }, []);
 
   // 1. Core Startup Listeners (Only lightweight configuration collections)
   useEffect(() => {
     let unsubs: (() => void)[] = [];
+    let listenersInitialized = false;
     
     const setupCoreListeners = () => {
+      if (listenersInitialized) return;
+      listenersInitialized = true;
+
       // Listener de Ajustes (Esencial para arrancar)
       unsubs.push(onSnapshot(doc(db, 'settings', 'global'), (snap) => {
         if (snap.exists()) {
             setAppState(p => ({ ...p, settings: snap.data() as SystemSettings }));
-            setSyncCount(c => c + 1);
         }
+        setCoreReady(prev => prev.settings ? prev : { ...prev, settings: true });
+      }, (err) => {
+        console.error("Error listening to settings:", err);
+        setCoreReady(prev => prev.settings ? prev : { ...prev, settings: true });
       }));
 
-      // Listener de Semanas (Esencial para el banner)
-      unsubs.push(onSnapshot(query(collection(db, 'weeks'), orderBy('startDate', 'desc'), limit(100)), (snap) => {
+      // Listener de Semanas (Ampliado a 500 para no perder ciclos de múltiples financieras)
+      unsubs.push(onSnapshot(query(collection(db, 'weeks'), orderBy('startDate', 'desc'), limit(500)), (snap) => {
           const weeks = snap.docs.map(d => ({ id: d.id, ...d.data() } as WorkWeek));
           setAppState(p => ({ ...p, weeks }));
-          setSyncCount(c => c + 1);
+          setCoreReady(prev => prev.weeks ? prev : { ...prev, weeks: true });
+      }, (err) => {
+          console.error("Error listening to weeks:", err);
+          setCoreReady(prev => prev.weeks ? prev : { ...prev, weeks: true });
       }));
 
       unsubs.push(onSnapshot(collection(db, 'supervisors'), (snap) => {
           setAppState(p => ({ ...p, supervisors: snap.docs.map(d => ({ id: d.id, ...d.data() } as Supervisor)) }));
-      }));
+      }, (err) => console.error("Error listening to supervisors:", err)));
 
       unsubs.push(onSnapshot(collection(db, 'system_users'), (snap) => {
           setAppState(p => ({ ...p, systemUsers: snap.docs.map(d => ({ id: d.id, ...d.data() } as SystemUser)) }));
-      }));
+      }, (err) => console.error("Error listening to system_users:", err)));
 
       unsubs.push(onSnapshot(collection(db, 'financieras'), (snap) => {
           setAppState(p => ({ ...p, financieras: snap.docs.map(d => ({ id: d.id, ...d.data() } as Financiera)) }));
-      }));
+      }, (err) => console.error("Error listening to financieras:", err)));
 
       unsubs.push(onSnapshot(collection(db, 'api_keys'), (snap) => {
           setAppState(p => ({ ...p, apiKeys: snap.docs.map(d => ({ id: d.id, ...d.data() } as ApiKey)) }));
-      }));
+      }, (err) => console.error("Error listening to api_keys:", err)));
     };
 
-    onAuthStateChanged(auth, (user) => { 
+    const unsubAuth = onAuthStateChanged(auth, (user) => { 
         if (user) setupCoreListeners(); 
         else signInAnonymously(auth).catch(e => console.error("Auth Error:", e)); 
     });
 
-    return () => unsubs.forEach(f => f());
+    return () => {
+      unsubAuth();
+      unsubs.forEach(f => f());
+    };
   }, []);
 
-  // 2. Dynamic, Role-based Resource Listeners (Loaded only AFTER successful login)
+  // 2. Dynamic, Role-based Resource Listeners (Keyed by primitives so login metadata updates never re-subscribe!)
   useEffect(() => {
-    if (!currentUser) {
-      // Clean up heavy state when logged out to prevent carryover
+    if (!currentUserRole) {
+      setOwnSupClients(null);
+      setFinStreamClients([]);
+      setFetchedClients({});
       setAppState(p => ({
         ...p,
         clients: [],
@@ -231,66 +275,72 @@ const App: React.FC = () => {
     let unsubs: (() => void)[] = [];
     const oneYearAgo = Date.now() - (365 * 24 * 60 * 60 * 1000);
 
-    if (currentUser.role === UserRole.SUPERVISOR) {
-      const supervisor = currentUser.data as Supervisor;
-      const finId = supervisor.financieraId || '';
-
-      // Stream clients only belonging to their own financiera (for renewals/coincidences checking)
-      // This is dynamic, scoped, and highly performant compared to global streaming of everything.
-      const clientsQuery = query(
-        collection(db, 'clients'), 
-        where('financieraId', '==', finId),
-        limit(2000)
+    if (currentUserRole === UserRole.SUPERVISOR) {
+      // A. Guaranteed stream of 100% of this supervisor's OWN clients (no limit, single-field auto-index).
+      // Fixes clients disappearing past 2,000 financiera docs or when financieraId differs!
+      const ownClientsQuery = query(
+        collection(db, 'clients'),
+        where('supervisorId', '==', currentUserId)
       );
+      unsubs.push(onSnapshot(ownClientsQuery, (snap) => {
+        setOwnSupClients(snap.docs.map(d => ({ id: d.id, ...d.data() } as Client)));
+      }, (err) => console.error("Error listening to supervisor clients:", err)));
 
-      unsubs.push(onSnapshot(clientsQuery, (snap) => {
-        setAppState(p => ({ 
-          ...p, 
-          clients: snap.docs.map(d => ({ id: d.id, ...d.data() } as Client)) 
-        }));
-      }));
+      // B. Financiera stream (for renewal / coincidence / aval checks)
+      if (currentUserFinId) {
+        const finClientsQuery = query(
+          collection(db, 'clients'),
+          where('financieraId', '==', currentUserFinId),
+          limit(2000)
+        );
+        unsubs.push(onSnapshot(finClientsQuery, (snap) => {
+          setFinStreamClients(snap.docs.map(d => ({ id: d.id, ...d.data() } as Client)));
+        }, (err) => console.error("Error listening to financiera clients:", err)));
 
-      // Stream visits only registered by this specific supervisor for the last year
-      // This reduces visits data from tens of thousands of other supervisors down to theirs only!
+        // Stream QR batches corresponding to their company (bumped from 150 -> 500)
+        const qrQuery = query(
+          collection(db, 'qr_batches'),
+          where('financieraId', '==', currentUserFinId),
+          limit(500)
+        );
+        unsubs.push(onSnapshot(qrQuery, (snap) => {
+          setAppState(p => ({
+            ...p,
+            qrBatches: snap.docs.map(d => ({ id: d.id, ...d.data() } as QRCodeBatch))
+          }));
+        }, (err) => console.error("Error listening to supervisor qr_batches:", err)));
+      } else {
+        setFinStreamClients([]);
+      }
+
+      // Stream visits registered by this specific supervisor (single-field auto-index)
       const visitsQuery = query(
         collection(db, 'visits'),
-        where('supervisorId', '==', supervisor.id)
+        where('supervisorId', '==', currentUserId)
       );
-
       unsubs.push(onSnapshot(visitsQuery, (snap) => {
-        setAppState(p => ({ 
-          ...p, 
-          visits: snap.docs.map(d => ({ id: d.id, ...d.data() } as Visit)) 
+        setAppState(p => ({
+          ...p,
+          visits: snap.docs.map(d => ({ id: d.id, ...d.data() } as Visit))
         }));
-      }));
-
-      // Stream only QR batches corresponding to their company
-      const qrQuery = query(
-        collection(db, 'qr_batches'),
-        where('financieraId', '==', finId),
-        limit(150)
-      );
-
-      unsubs.push(onSnapshot(qrQuery, (snap) => {
-        setAppState(p => ({ 
-          ...p, 
-          qrBatches: snap.docs.map(d => ({ id: d.id, ...d.data() } as QRCodeBatch)) 
-        }));
-      }));
+      }, (err) => console.error("Error listening to supervisor visits:", err)));
 
     } else {
-      // Admins and viewers stream global data (but we enforce proper limits to keep server-side & client-side fast)
+      setOwnSupClients(null);
+      setFinStreamClients([]);
+
+      // Admins and viewers stream global data with limits
       const clientsQuery = query(
         collection(db, 'clients'),
         orderBy('registeredAt', 'desc'),
         limit(3000)
       );
       unsubs.push(onSnapshot(clientsQuery, (snap) => {
-        setAppState(p => ({ 
-          ...p, 
-          clients: snap.docs.map(d => ({ id: d.id, ...d.data() } as Client)) 
+        setAppState(p => ({
+          ...p,
+          clients: snap.docs.map(d => ({ id: d.id, ...d.data() } as Client))
         }));
-      }));
+      }, (err) => console.error("Error listening to global clients:", err)));
 
       const visitsQuery = query(
         collection(db, 'visits'),
@@ -299,11 +349,11 @@ const App: React.FC = () => {
         limit(2500)
       );
       unsubs.push(onSnapshot(visitsQuery, (snap) => {
-        setAppState(p => ({ 
-          ...p, 
-          visits: snap.docs.map(d => ({ id: d.id, ...d.data() } as Visit)) 
+        setAppState(p => ({
+          ...p,
+          visits: snap.docs.map(d => ({ id: d.id, ...d.data() } as Visit))
         }));
-      }));
+      }, (err) => console.error("Error listening to global visits:", err)));
 
       const qrQuery = query(
         collection(db, 'qr_batches'),
@@ -311,39 +361,70 @@ const App: React.FC = () => {
         limit(500)
       );
       unsubs.push(onSnapshot(qrQuery, (snap) => {
-        setAppState(p => ({ 
-          ...p, 
-          qrBatches: snap.docs.map(d => ({ id: d.id, ...d.data() } as QRCodeBatch)) 
+        setAppState(p => ({
+          ...p,
+          qrBatches: snap.docs.map(d => ({ id: d.id, ...d.data() } as QRCodeBatch))
         }));
-      }));
+      }, (err) => console.error("Error listening to global qr_batches:", err)));
     }
 
     return () => unsubs.forEach(f => f());
-  }, [currentUser]);
+  }, [currentUserRole, currentUserId, currentUserFinId]);
 
-  // Solo quitamos el loading si hemos recibido al menos 2 pulsos de datos (Ajustes + Semanas)
-  // o si pasa demasiado tiempo (timeout de 5s para no bloquear al usuario)
+  // Merge live snapshots + on-demand fetched clients so snapshots NEVER wipe global search hits
+  const mergedClients = useMemo(() => {
+    const byId = new Map<string, Client>();
+    if (currentUserRole === UserRole.SUPERVISOR) {
+      for (const c of finStreamClients) byId.set(c.id, c);
+      if (ownSupClients) {
+        for (const c of ownSupClients) byId.set(c.id, c);
+      }
+    } else {
+      for (const c of appState.clients) byId.set(c.id, c);
+    }
+    (Object.values(fetchedClients) as Client[]).forEach(c => {
+      if (!byId.has(c.id)) {
+        byId.set(c.id, c);
+      }
+    });
+    return Array.from(byId.values());
+  }, [currentUserRole, ownSupClients, finStreamClients, appState.clients, fetchedClients]);
+
+  // Solo quitamos el loading cuando tanto Ajustes como Semanas hayan respondido (o timeout de 5s)
   useEffect(() => {
-      if (syncCount >= 2) {
+      if (coreReady.settings && coreReady.weeks) {
           setLoading(false);
       }
       const timeout = setTimeout(() => setLoading(false), 5000);
       return () => clearTimeout(timeout);
-  }, [syncCount]);
+  }, [coreReady.settings, coreReady.weeks]);
 
-  // Sync currentUser data with appState (for permission updates)
+  // Sync currentUser data with appState (for permission updates) without churning unnecessarily
   useEffect(() => {
       if (currentUser?.role === UserRole.SUPERVISOR && currentUser.data) {
           const updatedSup = appState.supervisors.find(s => s.id === (currentUser.data as Supervisor).id);
-          if (updatedSup && JSON.stringify(updatedSup) !== JSON.stringify(currentUser.data)) {
-              setCurrentUser(prev => prev ? { ...prev, data: updatedSup, name: updatedSup.name } : null);
+          if (updatedSup) {
+              const prevSup = currentUser.data as Supervisor;
+              const permissionsChanged =
+                  updatedSup.name !== prevSup.name ||
+                  updatedSup.pin !== prevSup.pin ||
+                  updatedSup.financieraId !== prevSup.financieraId ||
+                  updatedSup.canEditClients !== prevSup.canEditClients ||
+                  updatedSup.canArchiveClients !== prevSup.canArchiveClients ||
+                  updatedSup.canEditPhotos !== prevSup.canEditPhotos ||
+                  updatedSup.birthDay !== prevSup.birthDay ||
+                  updatedSup.birthMonth !== prevSup.birthMonth;
+              if (permissionsChanged) {
+                  setCurrentUser(prev => prev ? { ...prev, data: updatedSup, name: updatedSup.name } : null);
+              }
           }
       }
   }, [appState.supervisors, currentUser]);
 
-  // Auto-rotación de ciclos por financiera según el día configurado (cycleStartDay)
+  // Auto-rotación de ciclos por financiera (solo ejecuta el ADMIN para evitar carreras entre dispositivos)
   const isAdvancingCycleRef = useRef(false);
   useEffect(() => {
+      if (currentUserRole !== UserRole.ADMIN) return;
       if (appState.weeks.length === 0 || appState.financieras.length === 0 || isAdvancingCycleRef.current) return;
 
       const now = Date.now();
@@ -455,8 +536,18 @@ const App: React.FC = () => {
     }
     if (sup) {
       setCurrentUser({ role: UserRole.SUPERVISOR, data: sup, name: sup.name });
-      const meta = await getDeviceMetadata();
-      await updateDoc(doc(db, 'supervisors', sup.id), { lastLoginMetadata: meta, loginHistory: arrayUnion(meta) });
+      try {
+        const meta = await getDeviceMetadata();
+        const existingHistory = Array.isArray(sup.loginHistory) ? sup.loginHistory : [];
+        // Cap loginHistory at 20 entries to prevent unbounded 1 MiB document growth & startup bloat
+        const cappedHistory = [...existingHistory.slice(-19), meta];
+        await updateDoc(doc(db, 'supervisors', sup.id), {
+          lastLoginMetadata: meta,
+          loginHistory: cappedHistory
+        });
+      } catch (e) {
+        console.warn("Could not persist login metadata:", e);
+      }
       return;
     } 
     alert("PIN Inválido");
@@ -472,15 +563,25 @@ const App: React.FC = () => {
       return;
     }
     const meta = await getDeviceMetadata();
+    const finId = supervisor.financieraId || '';
     const clientPayload = cleanUndefined({ 
       ...data, 
       id: qrId, 
       supervisorId: supervisor.id, 
       registeredBySupervisorId: supervisor.id, // NEW: Track who registered them
-      financieraId: supervisor.financieraId || '', // Inherit from supervisor
+      financieraId: finId, // Inherit from supervisor
       registeredAt: Date.now(),
       weekId: currentWeek.id, // NEW: Explicitly link to current active week
-      isRenewal: !!isRenewal
+      isRenewal: !!isRenewal,
+      nameNormalized: normalizePersonName(data.name),
+      searchTokens: buildSearchTokens({
+        id: qrId,
+        name: data.name,
+        cellphone: data.cellphone,
+        address: data.address,
+        avalName: data.avalName,
+        avales: data.avales
+      })
     });
     await setDoc(doc(db, 'clients', qrId), clientPayload);
 
@@ -490,12 +591,18 @@ const App: React.FC = () => {
         const visitsQuery = query(collection(db, 'visits'), where('clientId', '==', originalClientId));
         const visitsSnap = await getDocs(visitsQuery);
         const ops = visitsSnap.docs.map(visitDoc => (batch: ReturnType<typeof writeBatch>) => {
-          batch.update(visitDoc.ref, { clientId: qrId });
+          batch.update(visitDoc.ref, { clientId: qrId, financieraId: finId });
         });
         await commitBatchOperations(ops);
 
         // Delete old client document
         await deleteDoc(doc(db, 'clients', originalClientId));
+        setFetchedClients(prev => {
+          if (!(originalClientId in prev)) return prev;
+          const next = { ...prev };
+          delete next[originalClientId];
+          return next;
+        });
       } catch (err) {
         console.error("Error migrating visits or deleting old client:", err);
       }
@@ -505,6 +612,7 @@ const App: React.FC = () => {
       await addDoc(collection(db, 'visits'), { 
         clientId: qrId, 
         supervisorId: (currentUser.data as Supervisor).id, 
+        financieraId: finId,
         weekId: currentWeek.id, 
         timestamp: Date.now(), 
         latitude: data.latitude, 
@@ -517,14 +625,15 @@ const App: React.FC = () => {
   const recordVisit = async (qrId: string, lat: number, lng: number) => {
     if (currentUser?.role !== UserRole.SUPERVISOR) throw new Error("Cerrado");
     const supervisor = currentUser.data as Supervisor;
-    const currentWeek = appState.weeks.find(w => w.isActive && w.financieraId === (supervisor.financieraId || ''));
+    const finId = supervisor.financieraId || '';
+    const currentWeek = appState.weeks.find(w => w.isActive && w.financieraId === finId);
     if (!currentWeek) throw new Error("Cerrado");
     const meta = await getDeviceMetadata();
-    await addDoc(collection(db, 'visits'), { clientId: qrId, supervisorId: (currentUser.data as Supervisor).id, weekId: currentWeek.id, timestamp: Date.now(), latitude: lat, longitude: lng, deviceMetadata: meta });
+    await addDoc(collection(db, 'visits'), { clientId: qrId, supervisorId: (currentUser.data as Supervisor).id, financieraId: finId, weekId: currentWeek.id, timestamp: Date.now(), latitude: lat, longitude: lng, deviceMetadata: meta });
   };
   const updateAvalVisit = async (clientId: string, url: string, lat: number, lng: number, index: number = 0, guarantees?: Guarantee[], photoUrl?: string, isComplete?: boolean) => {
       const clientRef = doc(db, 'clients', clientId);
-      const clientDoc = appState.clients.find(c => c.id === clientId);
+      const clientDoc = mergedClients.find(c => c.id === clientId);
       
       const existingAvales = clientDoc?.avales ? [...clientDoc.avales] : [];
       
@@ -655,20 +764,23 @@ const App: React.FC = () => {
   const updateSupervisor = async (id: string, name: string, pin: string, canEditClients: boolean, canArchiveClients: boolean, canEditPhotos: boolean, financieraId: string, birthDay?: number, birthMonth?: number) => { await updateDoc(doc(db, 'supervisors', id), { name, pin, canEditClients, canArchiveClients, canEditPhotos, financieraId, birthDay: birthDay || null, birthMonth: birthMonth || null }); };
   const updateSupervisorSelf = async (id: string, data: Partial<Supervisor>) => { await updateDoc(doc(db, 'supervisors', id), data); };
   const batchUpdateSupervisors = async (ids: string[], data: Partial<Supervisor>) => {
-    for (const id of ids) {
-      await updateDoc(doc(db, 'supervisors', id), data);
-    }
+    const ops = ids.map(id => (batch: ReturnType<typeof writeBatch>) => {
+      batch.update(doc(db, 'supervisors', id), data);
+    });
+    await commitBatchOperations(ops);
   };
   const deleteSupervisor = async (id: string) => { 
-    await deleteDoc(doc(db, 'supervisors', id)); 
-    // Remove from all system users
+    const ops: ((batch: ReturnType<typeof writeBatch>) => void)[] = [
+      batch => batch.delete(doc(db, 'supervisors', id))
+    ];
     for (const user of appState.systemUsers) {
       if (user.assignedSupervisorIds.includes(id)) {
-        await updateDoc(doc(db, 'system_users', user.id), {
+        ops.push(batch => batch.update(doc(db, 'system_users', user.id), {
           assignedSupervisorIds: user.assignedSupervisorIds.filter(sid => sid !== id)
-        });
+        }));
       }
     }
+    await commitBatchOperations(ops);
   };
   const updateSettings = async (
     prefixOrSettings: string | Partial<SystemSettings>, 
@@ -763,9 +875,18 @@ const App: React.FC = () => {
 
   const deleteClient = async (clientId: string) => {
     if (currentUser?.role === UserRole.ADMIN) {
-      await deleteDoc(doc(db, 'clients', clientId));
       const visitsSnap = await getDocs(query(collection(db, 'visits'), where('clientId', '==', clientId)));
-      for (const d of visitsSnap.docs) await deleteDoc(d.ref);
+      const ops: ((batch: ReturnType<typeof writeBatch>) => void)[] = [
+        batch => batch.delete(doc(db, 'clients', clientId)),
+        ...visitsSnap.docs.map(d => (batch: ReturnType<typeof writeBatch>) => batch.delete(d.ref))
+      ];
+      await commitBatchOperations(ops);
+      setFetchedClients(prev => {
+        if (!(clientId in prev)) return prev;
+        const next = { ...prev };
+        delete next[clientId];
+        return next;
+      });
     }
   };
 
@@ -809,7 +930,16 @@ const App: React.FC = () => {
       // 3. Delete old client record
       await deleteDoc(oldDocRef);
 
-      // 4. Update local state
+      // 4. Update local state & fetched cache
+      setFetchedClients(prev => {
+        if (!(sourceOldClientId in prev)) return prev;
+        const next = { ...prev };
+        delete next[sourceOldClientId];
+        if (next[targetNewClientId]) {
+          next[targetNewClientId] = { ...next[targetNewClientId], isRenewal: true };
+        }
+        return next;
+      });
       setAppState(prev => ({
         ...prev,
         clients: prev.clients.filter(c => c.id !== sourceOldClientId).map(c => {
@@ -833,44 +963,122 @@ const App: React.FC = () => {
     }
   };
   
-  const fetchClientById = async (clientId: string): Promise<Client | null> => {
+  const fetchClientById = useCallback(async (clientId: string): Promise<Client | null> => {
+    const cleanId = clientId.trim().toUpperCase();
+    if (!cleanId) return null;
     try {
-      const snap = await getDoc(doc(db, 'clients', clientId));
+      const snap = await getDoc(doc(db, 'clients', cleanId));
       if (snap.exists()) {
         const clientData = { id: snap.id, ...snap.data() } as Client;
-        // If not in local state, add it temporarily to avoid re-fetching
-        setAppState(prev => {
-          if (prev.clients.find(c => c.id === clientId)) return prev;
-          return { ...prev, clients: [clientData, ...prev.clients] };
-        });
+        setFetchedClients(prev => ({ ...prev, [clientData.id]: clientData }));
         return clientData;
       }
     } catch (error) {
       console.error("Error fetching client:", error);
     }
     return null;
-  };
+  }, []);
 
-  const searchClientsByName = async (nameQuery: string): Promise<Client[]> => {
-    try {
-      const q = query(
-        collection(db, 'clients'),
-        where('name', '>=', nameQuery.toUpperCase()),
-        where('name', '<=', nameQuery.toUpperCase() + '\uf8ff'),
-        limit(20)
+  const searchClientsByName = useCallback(async (rawQuery: string, scopedFinancieraId?: string): Promise<Client[]> => {
+    const trimmed = rawQuery.trim();
+    if (!trimmed) return [];
+
+    const upper = trimmed.toUpperCase();
+    const norm = normalizePersonName(trimmed);
+    const words = norm.split(/\s+/).filter(w => w.length >= 2);
+    const digitsOnly = trimmed.replace(/\D/g, '');
+    const isPhoneLike = digitsOnly.length >= 8 && digitsOnly.length <= 12;
+    const isSingleTokenId = !/\s/.test(trimmed);
+
+    const tasks: Promise<Client[]>[] = [];
+
+    // 1. Exact QR ID lookup (if no whitespace)
+    if (isSingleTokenId) {
+      tasks.push(
+        getDoc(doc(db, 'clients', upper))
+          .then(snap => snap.exists() ? [{ id: snap.id, ...snap.data() } as Client] : [])
+          .catch(() => [])
       );
-      const snap = await getDocs(q);
-      const results = snap.docs.map(d => ({ id: d.id, ...d.data() } as Client));
-      
+    }
+
+    // 2. Prefix match on name (matches all existing unmigrated documents, single-field auto-index)
+    tasks.push(
+      getDocs(query(
+        collection(db, 'clients'),
+        where('name', '>=', upper),
+        where('name', '<=', upper + '\uf8ff'),
+        limit(50)
+      ))
+        .then(snap => snap.docs.map(d => ({ id: d.id, ...d.data() } as Client)))
+        .catch(() => [])
+    );
+
+    // 3. Accent-free prefix match on name (in case query differs from stored accented chars)
+    if (norm && norm !== upper) {
+      tasks.push(
+        getDocs(query(
+          collection(db, 'clients'),
+          where('name', '>=', norm),
+          where('name', '<=', norm + '\uf8ff'),
+          limit(50)
+        ))
+          .then(snap => snap.docs.map(d => ({ id: d.id, ...d.data() } as Client)))
+          .catch(() => [])
+      );
+    }
+
+    // 4. Token search (finds surnames / middle names / accent-insensitive on documents saved with searchTokens)
+    if (words.length > 0) {
+      const longestWord = [...words].sort((a, b) => b.length - a.length)[0];
+      tasks.push(
+        getDocs(query(
+          collection(db, 'clients'),
+          where('searchTokens', 'array-contains', longestWord),
+          limit(50)
+        ))
+          .then(snap => snap.docs.map(d => ({ id: d.id, ...d.data() } as Client)))
+          .catch(() => [])
+      );
+    }
+
+    // 5. Exact phone lookup when query looks like a phone number
+    if (isPhoneLike) {
+      tasks.push(
+        getDocs(query(
+          collection(db, 'clients'),
+          where('cellphone', '==', digitsOnly),
+          limit(20)
+        ))
+          .then(snap => snap.docs.map(d => ({ id: d.id, ...d.data() } as Client)))
+          .catch(() => [])
+      );
+    }
+
+    try {
+      const settled = await Promise.all(tasks);
+      const uniqueById = new Map<string, Client>();
+      for (const batch of settled) {
+        for (const c of batch) {
+          if (scopedFinancieraId && c.financieraId !== scopedFinancieraId) continue;
+          uniqueById.set(c.id, c);
+        }
+      }
+      // If multi-word token search returned broader matches, refine client-side
+      const results = Array.from(uniqueById.values()).filter(c => {
+        if (c.id.toUpperCase() === upper) return true;
+        if (isPhoneLike && (c.cellphone || '').replace(/\D/g, '').includes(digitsOnly)) return true;
+        const cNorm = normalizePersonName(c.name);
+        if (words.length <= 1) return true;
+        return words.every(w => cNorm.includes(w));
+      });
+
       if (results.length > 0) {
-        setAppState(prev => {
-          const newClients = [...prev.clients];
-          results.forEach(res => {
-            if (!newClients.find(c => c.id === res.id)) {
-              newClients.unshift(res);
-            }
-          });
-          return { ...prev, clients: newClients };
+        setFetchedClients(prev => {
+          const next = { ...prev };
+          for (const res of results) {
+            next[res.id] = res;
+          }
+          return next;
         });
       }
       return results;
@@ -878,7 +1086,7 @@ const App: React.FC = () => {
       console.error("Error searching clients by name:", error);
       return [];
     }
-  };
+  }, []);
 
   const addFinanciera = async (name: string, minGuarantees?: number, requireClientPhoto?: boolean, requireFacade?: boolean, logoUrl?: string, guarantorRules?: GuarantorRange[], logoGifUrl?: string, requireGuaranteesForAval?: boolean, minGuaranteesForAval?: number, requireGuarantorPhoto?: boolean, requireGuarantorFacade?: boolean, maxClientActiveLoans?: number, maxAvalRegistrations?: number, maxClientAsAval?: number, birthdayPetUrl?: string, cycleStartDay?: number) => { 
     await addDoc(collection(db, 'financieras'), { 
@@ -941,14 +1149,10 @@ const App: React.FC = () => {
   const deleteApiKey = async (id: string) => { await deleteDoc(doc(db, 'api_keys', id)); };
 
   const deleteQRBatch = async (batchId: string) => { 
-      // The batchId passed here is the 'B-...' string stored in the 'id' field of the document,
-      // NOT the Firestore Document ID (because of how we load data in setupListeners).
-      // We need to find the document that has this 'id' field.
       const q = query(collection(db, 'qr_batches'), where('id', '==', batchId));
       const snapshot = await getDocs(q);
-      snapshot.forEach(async (doc) => {
-          await deleteDoc(doc.ref);
-      });
+      const ops = snapshot.docs.map(d => (batch: ReturnType<typeof writeBatch>) => batch.delete(d.ref));
+      await commitBatchOperations(ops);
   };
 
   const migrateWeeksToLaFortuna = async () => {
@@ -1006,8 +1210,26 @@ const App: React.FC = () => {
         return;
     }
     try {
-      const sanitized = cleanUndefined(data);
+      const existing = mergedClients.find(c => c.id === clientId);
+      const enriched: Record<string, any> = { ...data };
+      if (data.name !== undefined || data.cellphone !== undefined || data.avalName !== undefined || data.avales !== undefined) {
+        const mergedForTokens = {
+          id: clientId,
+          name: data.name ?? existing?.name,
+          cellphone: data.cellphone ?? existing?.cellphone,
+          address: data.address ?? existing?.address,
+          avalName: data.avalName ?? existing?.avalName,
+          avales: data.avales ?? existing?.avales
+        };
+        enriched.nameNormalized = normalizePersonName(mergedForTokens.name);
+        enriched.searchTokens = buildSearchTokens(mergedForTokens);
+      }
+      const sanitized = cleanUndefined(enriched);
       await updateDoc(doc(db, 'clients', clientId), sanitized);
+      setFetchedClients(prev => {
+        if (!prev[clientId]) return prev;
+        return { ...prev, [clientId]: { ...prev[clientId], ...sanitized } };
+      });
     } catch (error) {
       console.error("Error al actualizar cliente en Firestore:", error);
       alert("Hubo un error al actualizar los datos en la base de datos.");
@@ -1033,14 +1255,31 @@ const App: React.FC = () => {
         });
       });
       
-      const visitsToMove = appState.visits.filter(v => clientIds.includes(v.clientId));
-      visitsToMove.forEach(v => {
+      // Query Firestore directly in chunks of 30 so visits outside the in-memory cap aren't orphaned
+      const visitRefsToMove = new Map<string, ReturnType<typeof doc>>();
+      for (let i = 0; i < clientIds.length; i += 30) {
+        const chunk = clientIds.slice(i, i + 30);
+        const snap = await getDocs(query(collection(db, 'visits'), where('clientId', 'in', chunk)));
+        snap.docs.forEach(d => visitRefsToMove.set(d.id, d.ref));
+      }
+      visitRefsToMove.forEach(ref => {
         ops.push(batch => {
-          batch.update(doc(db, 'visits', v.id), { weekId: targetWeekId });
+          batch.update(ref, { weekId: targetWeekId });
         });
       });
 
       await commitBatchOperations(ops);
+      setFetchedClients(prev => {
+        const next = { ...prev };
+        let changed = false;
+        clientIds.forEach(id => {
+          if (next[id]) {
+            next[id] = { ...next[id], weekId: targetWeekId, registeredAt: targetWeek.startDate + 1000 };
+            changed = true;
+          }
+        });
+        return changed ? next : prev;
+      });
     } catch (error) {
       console.error("Error moving clients to week:", error);
       alert("Hubo un error al mover los clientes.");
@@ -1070,7 +1309,7 @@ const App: React.FC = () => {
     try {
       const ops: ((batch: ReturnType<typeof writeBatch>) => void)[] = [];
       clientIds.forEach(id => {
-        const client = appState.clients.find(c => c.id === id);
+        const client = mergedClients.find(c => c.id === id);
         const updateData: Record<string, any> = {
           supervisorId: targetSupervisorId,
         };
@@ -1085,62 +1324,106 @@ const App: React.FC = () => {
         ops.push(batch => batch.update(doc(db, 'clients', id), updateData));
       });
 
-      // Also update visits associated with these clients so the new supervisor sees their visits in real-time
-      const visitsToMove = appState.visits.filter(v => clientIds.includes(v.clientId));
-      visitsToMove.forEach(v => {
-        ops.push(batch => batch.update(doc(db, 'visits', v.id), { supervisorId: targetSupervisorId }));
+      // Query Firestore directly in chunks of 30 so visits outside the in-memory cap are also reassigned
+      const visitUpdatePayload: Record<string, any> = { supervisorId: targetSupervisorId };
+      if (targetSupervisor.financieraId) {
+        visitUpdatePayload.financieraId = targetSupervisor.financieraId;
+      }
+      const visitRefsToMove = new Map<string, ReturnType<typeof doc>>();
+      for (let i = 0; i < clientIds.length; i += 30) {
+        const chunk = clientIds.slice(i, i + 30);
+        const snap = await getDocs(query(collection(db, 'visits'), where('clientId', 'in', chunk)));
+        snap.docs.forEach(d => visitRefsToMove.set(d.id, d.ref));
+      }
+      visitRefsToMove.forEach(ref => {
+        ops.push(batch => batch.update(ref, visitUpdatePayload));
       });
 
       await commitBatchOperations(ops);
+      setFetchedClients(prev => {
+        const next = { ...prev };
+        let changed = false;
+        clientIds.forEach(id => {
+          if (next[id]) {
+            next[id] = {
+              ...next[id],
+              supervisorId: targetSupervisorId,
+              ...(targetSupervisor.financieraId ? { financieraId: targetSupervisor.financieraId } : {})
+            };
+            changed = true;
+          }
+        });
+        return changed ? next : prev;
+      });
     } catch (error) {
       console.error("Error moving clients to supervisor:", error);
       alert("Hubo un error al reasignar la supervisora.");
     }
   };
 
-  const validQRs = new Set(appState.qrBatches.flatMap(b => b.codes || []).map(code => code.trim().toUpperCase()));
-  const dashboardData = currentUser?.role === UserRole.VIEWER ? (() => {
+  const validQRs = useMemo(() => {
+    const codes = new Set<string>();
+    for (const b of appState.qrBatches) {
+      if (Array.isArray(b.codes)) {
+        for (const code of b.codes) {
+          if (code) codes.add(code.trim().toUpperCase());
+        }
+      }
+    }
+    return codes;
+  }, [appState.qrBatches]);
+
+  const dashboardData = useMemo(() => {
+    const baseState: AppState = { ...appState, clients: mergedClients };
+    if (currentUser?.role !== UserRole.VIEWER) return baseState;
+
     const user = currentUser.data as SystemUser;
     const assignedSupIds = user.assignedSupervisorIds || [];
     const assignedFinIds = user.assignedFinancieraIds || [];
     const hasAssignedSups = assignedSupIds.length > 0;
-    const hasAssignedFins = assignedFinIds.length > 0;
+    const assignedSupSet = new Set(assignedSupIds);
+    const assignedFinSet = new Set(assignedFinIds);
+    const supFinMap = new Map<string, string>();
+    for (const s of appState.supervisors) {
+      if (s.financieraId) supFinMap.set(s.id, s.financieraId);
+    }
 
     return {
-      ...appState,
+      ...baseState,
       financieras: appState.financieras.filter(f => {
         if (hasAssignedSups) {
-          return appState.supervisors.some(s => s.financieraId === f.id && assignedSupIds.includes(s.id));
+          return appState.supervisors.some(s => s.financieraId === f.id && assignedSupSet.has(s.id));
         }
-        return assignedFinIds.includes(f.id);
+        return assignedFinSet.has(f.id);
       }),
       supervisors: appState.supervisors.filter(s => {
-        if (hasAssignedSups) {
-          return assignedSupIds.includes(s.id);
-        }
-        return assignedFinIds.includes(s.financieraId || '');
+        if (hasAssignedSups) return assignedSupSet.has(s.id);
+        return assignedFinSet.has(s.financieraId || '');
       }),
-      clients: appState.clients.filter(c => {
-        if (hasAssignedSups) {
-          return assignedSupIds.includes(c.supervisorId);
-        }
-        return assignedFinIds.includes(c.financieraId || '');
+      clients: mergedClients.filter(c => {
+        if (hasAssignedSups) return assignedSupSet.has(c.supervisorId);
+        return assignedFinSet.has(c.financieraId || '');
       }),
       visits: appState.visits.filter(v => {
-        if (hasAssignedSups) {
-          return assignedSupIds.includes(v.supervisorId);
-        }
-        const sup = appState.supervisors.find(s => s.id === v.supervisorId);
-        return assignedFinIds.includes(sup?.financieraId || '');
+        if (hasAssignedSups) return assignedSupSet.has(v.supervisorId);
+        return assignedFinSet.has(v.financieraId || supFinMap.get(v.supervisorId) || '');
       }),
-      qrBatches: appState.qrBatches.filter(b => {
-        return assignedFinIds.includes(b.financieraId || '');
-      }),
-      weeks: appState.weeks.filter(w => {
-        return assignedFinIds.includes(w.financieraId || '');
-      })
+      qrBatches: appState.qrBatches.filter(b => assignedFinSet.has(b.financieraId || '')),
+      weeks: appState.weeks.filter(w => assignedFinSet.has(w.financieraId || ''))
     };
-  })() : appState;
+  }, [appState, mergedClients, currentUser]);
+
+  const supervisorAllWeeks = useMemo(() => {
+    if (currentUserRole !== UserRole.SUPERVISOR) return [];
+    return appState.weeks.filter(w => w.financieraId === currentUserFinId);
+  }, [appState.weeks, currentUserRole, currentUserFinId]);
+
+  const supervisorActiveWeek = useMemo(() => {
+    if (currentUserRole !== UserRole.SUPERVISOR) return undefined;
+    return supervisorAllWeeks
+      .filter(w => w.isActive)
+      .sort((a, b) => b.startDate - a.startDate)[0];
+  }, [supervisorAllWeeks, currentUserRole]);
 
   const assignedFinancieraNames = currentUser?.role === UserRole.VIEWER 
     ? appState.financieras
@@ -1228,6 +1511,12 @@ const App: React.FC = () => {
             assignedFinancieraNames={assignedFinancieraNames}
             appLogo={appState.settings.logoUrl}
           >
+            <Suspense fallback={
+              <div className="h-full flex flex-col items-center justify-center p-10 text-center">
+                <Loader2 className="w-10 h-10 text-indigo-600 animate-spin mb-3" />
+                <p className="text-[10px] font-black uppercase tracking-widest text-slate-400">Cargando módulo...</p>
+              </div>
+            }>
             {(currentUser.role === UserRole.ADMIN || currentUser.role === UserRole.VIEWER) ? (
               <AdminPanel 
                 data={dashboardData} 
@@ -1270,7 +1559,7 @@ const App: React.FC = () => {
               />
             ) : <SupervisorPanel 
                   supervisor={currentUser.data as Supervisor} 
-                  clients={appState.clients} 
+                  clients={mergedClients} 
                   visits={appState.visits} 
                   onRegisterClient={registerClient} 
                   onRecordVisit={recordVisit} 
@@ -1278,14 +1567,16 @@ const App: React.FC = () => {
                   onUpdateClient={updateClient}
                   onDeleteClient={deleteClient}
                   onFetchClient={fetchClientById}
+                  onSearchClientsByName={searchClientsByName}
                   validQRs={validQRs} 
                   settings={appState.settings} 
-                  currentWeek={appState.weeks.find(w => w.isActive && w.financieraId === ((currentUser.data as Supervisor).financieraId || ''))} 
-                  allWeeks={appState.weeks.filter(w => w.financieraId === ((currentUser.data as Supervisor).financieraId || ''))} 
+                  currentWeek={supervisorActiveWeek} 
+                  allWeeks={supervisorAllWeeks} 
                   allSupervisors={appState.supervisors}
                   financieras={appState.financieras}
                   onUpdateSupervisorSelf={updateSupervisorSelf}
                 />}
+            </Suspense>
           </Layout>
         )}
 

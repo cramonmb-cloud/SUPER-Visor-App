@@ -1,17 +1,36 @@
 import { DeviceMetadata } from '../types';
 
+let cachedIp: string | null = null;
+let ipFetchInFlight: Promise<string> | null = null;
+
+const getClientIp = async (): Promise<string> => {
+  if (cachedIp) return cachedIp;
+  if (ipFetchInFlight) return ipFetchInFlight;
+
+  ipFetchInFlight = (async () => {
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 1500);
+      const response = await fetch('https://api.ipify.org?format=json', { signal: controller.signal });
+      clearTimeout(timeoutId);
+      const data = await response.json();
+      if (data?.ip) {
+        cachedIp = data.ip;
+        return data.ip;
+      }
+    } catch (e) {
+      console.warn('Could not fetch IP (timed out or offline):', e);
+    } finally {
+      ipFetchInFlight = null;
+    }
+    return 'Unknown';
+  })();
+
+  return ipFetchInFlight;
+};
+
 export const getDeviceMetadata = async (): Promise<DeviceMetadata> => {
-  let ip = 'Unknown';
-  try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 2500);
-    const response = await fetch('https://api.ipify.org?format=json', { signal: controller.signal });
-    clearTimeout(timeoutId);
-    const data = await response.json();
-    ip = data.ip;
-  } catch (e) {
-    console.warn('Could not fetch IP (timed out or offline):', e);
-  }
+  const ip = await getClientIp();
 
   const ua = navigator.userAgent;
   let os = 'Unknown OS';
