@@ -1,4 +1,4 @@
-const CACHE_NAME = 'visor-app-v8.42';
+const CACHE_NAME = 'visor-app-v8.52';
 const urlsToCache = [
   '/',
   '/index.html',

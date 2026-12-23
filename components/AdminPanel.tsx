@@ -206,6 +206,7 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
   const [exportUnusedOnly, setExportUnusedOnly] = useState(false);
   const [expandedBatchShowAll, setExpandedBatchShowAll] = useState<Record<string, boolean>>({});
   const [isGeneratingQR, setIsGeneratingQR] = useState(false);
+  const [exportingCardsState, setExportingCardsState] = useState<{ batchId: string; current: number; total: number } | null>(null);
   const lastPopulatedQrFinRef = React.useRef<string>('');
 
   // Week Forms
@@ -1753,6 +1754,37 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
     printWindow.document.write(html); printWindow.document.close(); printWindow.focus();
     printWindow.onafterprint = () => { try { printWindow.close(); } catch { /* ignore */ } };
     setTimeout(() => { printWindow.print(); }, 400);
+  };
+
+  const handleExportPaymentCardsPDF = async (batch: QRCodeBatch) => {
+    const codes = Array.isArray(batch.codes) ? batch.codes : [];
+    const codesToExport = exportUnusedOnly ? codes.filter(code => !clientIdsSet.has(code)) : codes;
+    if (codesToExport.length === 0) {
+      alert("No hay códigos disponibles para exportar en este lote.");
+      return;
+    }
+    setIsExporting(true);
+    setExportingCardsState({ batchId: batch.id, current: 0, total: codesToExport.length });
+    try {
+      const { exportQRCardsLetterPDF } = await import('../utils/qrCardsPdf');
+      const finName = (batch.financieraId && financierasById.get(batch.financieraId)?.name)
+        ? financierasById.get(batch.financieraId)!.name.replace(/[^a-zA-Z0-9_-]+/g, '_')
+        : 'Lote';
+      const first = codesToExport[0];
+      const last = codesToExport[codesToExport.length - 1];
+      const filename = `Tarjetas_${finName}_${first}_${last}.pdf`;
+      await exportQRCardsLetterPDF({
+        codes: codesToExport,
+        filename,
+        onProgress: (current, total) => setExportingCardsState({ batchId: batch.id, current, total }),
+      });
+    } catch (e) {
+      console.error("Error exportando tarjetas PDF:", e);
+      alert("Error al generar el PDF de tarjetas: " + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      setExportingCardsState(null);
+      setIsExporting(false);
+    }
   };
 
   // Helper to convert images to Base64 to bypass CORS in canvas
@@ -3731,6 +3763,21 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
                                         <button onClick={() => handleExportPDFBatch(batch)} title="Descargar Etiquetas PDF" className="p-2.5 text-red-600 bg-red-50 rounded-xl hover:bg-red-600 hover:text-white transition-all shadow-sm"><FileText className="w-4 h-4"/></button>
                                         <button onClick={() => handleDownloadJPGZip(batch)} title="Descargar ZIP con JPGs" className="p-2.5 text-blue-600 bg-blue-50 rounded-xl hover:bg-blue-600 hover:text-white transition-all shadow-sm"><ImageIconLucide className="w-4 h-4"/></button>
                                         <button onClick={() => handlePrintBatch(batch)} title="Vista de Impresión Rápida" className="p-2.5 text-emerald-600 bg-emerald-50 rounded-xl hover:bg-emerald-600 hover:text-white transition-all shadow-sm"><Printer className="w-4 h-4"/></button>
+                                        <button
+                                            onClick={() => handleExportPaymentCardsPDF(batch)}
+                                            disabled={exportingCardsState !== null}
+                                            title="Exportar Tarjetas Carta (4 por hoja) en 1 PDF"
+                                            className="p-2.5 text-indigo-600 bg-indigo-50 rounded-xl hover:bg-indigo-600 hover:text-white transition-all shadow-sm disabled:opacity-50 flex items-center gap-1"
+                                        >
+                                            {exportingCardsState?.batchId === batch.id ? (
+                                                <>
+                                                    <Loader2 className="w-4 h-4 animate-spin" />
+                                                    <span className="text-[9px] font-black">{exportingCardsState.current}/{exportingCardsState.total}</span>
+                                                </>
+                                            ) : (
+                                                <QrCode className="w-4 h-4" />
+                                            )}
+                                        </button>
                                         <button onClick={() => { if(confirm("¿Eliminar lote de QRs?")) onDeleteQRBatch(batch.id); }} className="p-2.5 text-red-600 bg-red-50 rounded-xl hover:bg-red-600 hover:text-white transition-all shadow-sm"><Trash2 className="w-4 h-4"/></button>
                                         <button onClick={() => setExpandedBatchId(isExpanded ? null : batch.id)} className="p-2.5 text-slate-600 bg-slate-100 rounded-xl shadow-sm">{isExpanded ? <ChevronUp className="w-4 h-4"/> : <ChevronDown className="w-4 h-4"/>}</button>
                                     </div>
