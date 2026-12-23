@@ -137,6 +137,7 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
   const [isSettingsMenuExpanded, setIsSettingsMenuExpanded] = useState(false);
   const [isSearchingGlobal, setIsSearchingGlobal] = useState(false);
   const [globalSearchStatus, setGlobalSearchStatus] = useState<string | null>(null);
+  const autoSearchedAdminTermRef = React.useRef<string>('');
   
   // MODALS STATE
   const [selectedSupervisorDetails, setSelectedSupervisorDetails] = useState<Supervisor | null>(null);
@@ -760,6 +761,43 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
   }, [baseFilteredClients, activeCompletionFilters, clientMetaById]);
 
   const totalClientPages = Math.ceil(filteredClients.length / clientsPerPage);
+
+  // Auto-search Firestore when local admin search yields 0 matches (avoids dead-end on historical/unloaded records)
+  useEffect(() => {
+    if (activeTab !== 'clients') return;
+    const term = debouncedClientSearch.trim();
+    if (term.length < 3) {
+      autoSearchedAdminTermRef.current = '';
+      return;
+    }
+    if (isSearchingGlobal || filteredClients.length > 0) return;
+    const termKey = term.toUpperCase();
+    if (autoSearchedAdminTermRef.current === termKey) return;
+
+    const timer = setTimeout(() => {
+      autoSearchedAdminTermRef.current = termKey;
+      setIsSearchingGlobal(true);
+      setGlobalSearchStatus('Buscando en el servidor...');
+      onSearchClientsByName(term)
+        .then((found) => {
+          if (found.length === 0) {
+            setGlobalSearchStatus('Sin coincidencias en el servidor.');
+          } else {
+            if (filterWeekId !== 'ALL') setFilterWeekId('ALL');
+            if (filterClientActivity !== 'ALL') setFilterClientActivity('ALL');
+            setGlobalSearchStatus(`${found.length} coincidencia(s) encontrada(s) en el servidor (mostrando todas las semanas).`);
+          }
+        })
+        .catch(() => {
+          setGlobalSearchStatus('Error al consultar el servidor.');
+        })
+        .finally(() => {
+          setIsSearchingGlobal(false);
+        });
+    }, 300);
+
+    return () => clearTimeout(timer);
+  }, [activeTab, debouncedClientSearch, filteredClients.length, isSearchingGlobal, onSearchClientsByName, filterWeekId, filterClientActivity]);
   const paginatedClients = useMemo(() => filteredClients.slice(
       (clientsPage - 1) * clientsPerPage,
       clientsPage * clientsPerPage

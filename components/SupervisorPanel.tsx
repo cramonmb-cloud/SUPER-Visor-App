@@ -95,6 +95,8 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
     const [isSearchingServer, setIsSearchingServer] = useState(false);
     const [serverSearchStatus, setServerSearchStatus] = useState<string | null>(null);
     const [renewalSearchStatus, setRenewalSearchStatus] = useState<string | null>(null);
+    const autoSearchedSupTermRef = useRef<string>('');
+    const autoSearchedRenewalTermRef = useRef<string>('');
     const [coincidenceClient, setCoincidenceClient] = useState<Client | null>(null); // NEW: Coincidence check state
     const [coincidenceAval, setCoincidenceAval] = useState<{ client: Client, count: number, isAlreadyClient: boolean, limit: number } | null>(null); // NEW: Coincidence check for aval
     const [ignoredNames, setIgnoredNames] = useState<string[]>([]); // NEW: Track ignored names to avoid re-triggering modal
@@ -925,7 +927,7 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
         });
     }, [supervisorClients, clientActivityFilter, clientCycleById, weeksIndex]);
 
-    // Direct search across ALL supervisor clients (and archived when on ARCHIVED tab, or matching financiera clients)
+    // Direct search across ALL loaded supervisor clients (and matching financiera clients, including archived hits)
     const portfolioSearchResults = useMemo(() => {
         const raw = portfolioSearch.trim();
         if (raw.length < 2) return [];
@@ -942,21 +944,24 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
         if (clientActivityFilter === 'ARCHIVED') {
             return archivedSupervisorClients.filter(matchFields);
         }
-        const ownHits = supervisorClients.filter(matchFields).sort((a, b) => (b.registeredAt || 0) - (a.registeredAt || 0));
-        const seen = new Set(ownHits.map(c => c.id));
+        const ownActiveHits = supervisorClients.filter(matchFields).sort((a, b) => (b.registeredAt || 0) - (a.registeredAt || 0));
+        const seen = new Set(ownActiveHits.map(c => c.id));
+        const ownArchivedHits = archivedSupervisorClients.filter(c => !seen.has(c.id) && matchFields(c));
+        ownArchivedHits.forEach(c => seen.add(c.id));
         const otherHits = financieraClients.filter(c => !seen.has(c.id) && matchFields(c)).slice(0, 15);
-        return [...ownHits, ...otherHits];
+        return [...ownActiveHits, ...ownArchivedHits, ...otherHits];
     }, [portfolioSearch, clientActivityFilter, archivedSupervisorClients, supervisorClients, financieraClients]);
 
     const handleServerPortfolioSearch = useCallback(async () => {
         const term = portfolioSearch.trim();
         if (!onSearchClientsByName || term.length < 3 || isSearchingServer) return;
+        autoSearchedSupTermRef.current = term.toUpperCase();
         setIsSearchingServer(true);
         setServerSearchStatus(null);
         try {
             const found = await onSearchClientsByName(term, supervisor.financieraId);
             if (found.length === 0) {
-                setServerSearchStatus('No se encontraron más coincidencias en el servidor.');
+                setServerSearchStatus('No se encontraron coincidencias en el servidor.');
             } else {
                 setServerSearchStatus(`${found.length} coincidencia(s) cargada(s) desde el servidor.`);
             }
@@ -964,6 +969,90 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
             setIsSearchingServer(false);
         }
     }, [portfolioSearch, onSearchClientsByName, isSearchingServer, supervisor.financieraId]);
+
+    // Auto-search Firestore when local portfolio search finds 0 matches
+    useEffect(() => {
+        const term = portfolioSearch.trim();
+        if (!term || term.length < 3) {
+            autoSearchedSupTermRef.current = '';
+            return;
+        }
+        if (!onSearchClientsByName || isSearchingServer || portfolioSearchResults.length > 0) return;
+        const termKey = term.toUpperCase();
+        if (autoSearchedSupTermRef.current === termKey) return;
+
+        const timer = setTimeout(() => {
+            autoSearchedSupTermRef.current = termKey;
+            setIsSearchingServer(true);
+            setServerSearchStatus(null);
+            onSearchClientsByName(term, supervisor.financieraId)
+                .then((found) => {
+                    if (found.length === 0) {
+                        setServerSearchStatus('No se encontraron coincidencias en el servidor.');
+                    } else {
+                        setServerSearchStatus(`${found.length} coincidencia(s) cargada(s) desde el servidor.`);
+                    }
+                })
+                .catch(() => {
+                    setServerSearchStatus('Error al consultar el servidor.');
+                })
+                .finally(() => {
+                    setIsSearchingServer(false);
+                });
+        }, 400);
+
+        return () => clearTimeout(timer);
+    }, [portfolioSearch, portfolioSearchResults.length, onSearchClientsByName, isSearchingServer, supervisor.financieraId]);
+
+    // Auto-search Firestore in renewal mode when local matches are 0
+    const renewalLocalMatchesCount = useMemo(() => {
+        if (!isRenewalMode) return 0;
+        const raw = clientSearchQuery.trim();
+        if (raw.length <= 2) return 0;
+        const normQ = normalizePersonName(raw);
+        const upperQ = raw.toUpperCase();
+        const digitsQ = raw.replace(/\D/g, '');
+        return financieraClients.filter(c =>
+            normalizePersonName(c.name).includes(normQ) ||
+            c.id.toUpperCase().includes(upperQ) ||
+            (digitsQ.length >= 4 && (c.cellphone || '').replace(/\D/g, '').includes(digitsQ))
+        ).length;
+    }, [isRenewalMode, clientSearchQuery, financieraClients]);
+
+    useEffect(() => {
+        if (!isRenewalMode) {
+            autoSearchedRenewalTermRef.current = '';
+            return;
+        }
+        const term = clientSearchQuery.trim();
+        if (term.length <= 2) {
+            autoSearchedRenewalTermRef.current = '';
+            return;
+        }
+        if (!onSearchClientsByName || isSearchingServer || renewalLocalMatchesCount > 0) return;
+        const termKey = term.toUpperCase();
+        if (autoSearchedRenewalTermRef.current === termKey) return;
+
+        const timer = setTimeout(() => {
+            autoSearchedRenewalTermRef.current = termKey;
+            setIsSearchingServer(true);
+            setRenewalSearchStatus(null);
+            onSearchClientsByName(term, supervisor.financieraId)
+                .then((found) => {
+                    if (found.length === 0) {
+                        setRenewalSearchStatus('Sin coincidencias en el servidor.');
+                    }
+                })
+                .catch(() => {
+                    setRenewalSearchStatus('Error al consultar el servidor.');
+                })
+                .finally(() => {
+                    setIsSearchingServer(false);
+                });
+        }, 400);
+
+        return () => clearTimeout(timer);
+    }, [isRenewalMode, clientSearchQuery, renewalLocalMatchesCount, onSearchClientsByName, isSearchingServer, supervisor.financieraId]);
 
     const { currentWeekClients, pastWeeksGrouped, otherClients } = useMemo(() => {
         const current: Client[] = [];
@@ -2764,17 +2853,22 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                             </h4>
                             {portfolioSearchResults.length > 0 ? (
                                 portfolioSearchResults.map(renderClientCard)
+                            ) : isSearchingServer ? (
+                                <div className="p-6 bg-white rounded-2xl border border-indigo-100 text-center flex flex-col items-center gap-2">
+                                    <Loader2 className="w-5 h-5 text-indigo-600 animate-spin" />
+                                    <p className="text-[10px] font-black text-indigo-600 uppercase tracking-wide">Buscando en el servidor...</p>
+                                </div>
                             ) : (
                                 <div className="p-6 bg-white rounded-2xl border border-dashed border-slate-200 text-center space-y-2">
-                                    <p className="text-[10px] font-black text-slate-400 uppercase">Sin coincidencias locales</p>
+                                    <p className="text-[10px] font-black text-slate-400 uppercase">{serverSearchStatus || 'Sin coincidencias locales'}</p>
                                     {onSearchClientsByName && portfolioSearch.trim().length >= 3 && (
                                         <button
                                             onClick={handleServerPortfolioSearch}
                                             disabled={isSearchingServer}
                                             className="px-4 py-2 bg-indigo-600 text-white rounded-xl text-[10px] font-black uppercase inline-flex items-center gap-1.5"
                                         >
-                                            {isSearchingServer ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />}
-                                            Buscar en servidor
+                                            <Search className="w-3.5 h-3.5" />
+                                            Reintentar en servidor
                                         </button>
                                     )}
                                 </div>
@@ -3447,29 +3541,37 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                                                 ))
                                             }
                                             {renewalMatches.length === 0 && (
-                                                <div className="p-4 text-center space-y-2">
-                                                    <p className="text-[10px] font-bold text-slate-400 uppercase">{renewalSearchStatus || 'No se encontraron coincidencias locales'}</p>
-                                                    {onSearchClientsByName && (
-                                                        <button
-                                                            type="button"
-                                                            disabled={isSearchingServer}
-                                                            onClick={async () => {
-                                                                setIsSearchingServer(true);
-                                                                setRenewalSearchStatus(null);
-                                                                try {
-                                                                    const found = await onSearchClientsByName(clientSearchQuery.trim(), supervisor.financieraId);
-                                                                    if (found.length === 0) setRenewalSearchStatus('Sin coincidencias en el servidor.');
-                                                                } finally {
-                                                                    setIsSearchingServer(false);
-                                                                }
-                                                            }}
-                                                            className="px-3 py-1.5 bg-amber-100 text-amber-800 rounded-xl text-[9px] font-black uppercase inline-flex items-center gap-1"
-                                                        >
-                                                            {isSearchingServer ? <Loader2 className="w-3 h-3 animate-spin" /> : <Search className="w-3 h-3" />}
-                                                            Buscar en servidor
-                                                        </button>
-                                                    )}
-                                                </div>
+                                                isSearchingServer ? (
+                                                    <div className="p-4 text-center flex flex-col items-center gap-1.5">
+                                                        <Loader2 className="w-4 h-4 text-amber-600 animate-spin" />
+                                                        <p className="text-[10px] font-bold text-amber-700 uppercase">Buscando en el servidor...</p>
+                                                    </div>
+                                                ) : (
+                                                    <div className="p-4 text-center space-y-2">
+                                                        <p className="text-[10px] font-bold text-slate-400 uppercase">{renewalSearchStatus || 'No se encontraron coincidencias locales'}</p>
+                                                        {onSearchClientsByName && (
+                                                            <button
+                                                                type="button"
+                                                                disabled={isSearchingServer}
+                                                                onClick={async () => {
+                                                                    autoSearchedRenewalTermRef.current = clientSearchQuery.trim().toUpperCase();
+                                                                    setIsSearchingServer(true);
+                                                                    setRenewalSearchStatus(null);
+                                                                    try {
+                                                                        const found = await onSearchClientsByName(clientSearchQuery.trim(), supervisor.financieraId);
+                                                                        if (found.length === 0) setRenewalSearchStatus('Sin coincidencias en el servidor.');
+                                                                    } finally {
+                                                                        setIsSearchingServer(false);
+                                                                    }
+                                                                }}
+                                                                className="px-3 py-1.5 bg-amber-100 text-amber-800 rounded-xl text-[9px] font-black uppercase inline-flex items-center gap-1"
+                                                            >
+                                                                <Search className="w-3 h-3" />
+                                                                Reintentar en servidor
+                                                            </button>
+                                                        )}
+                                                    </div>
+                                                )
                                             )}
                                         </div>
                                         );
