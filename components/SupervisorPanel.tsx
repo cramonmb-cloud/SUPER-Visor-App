@@ -5854,184 +5854,247 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                 </div>
             )}
 
-            {/* MODAL HISTORIAL Y DETALLES DEL CLIENTE (SUPERVISOR) - COMPACTO */}
+            {/* MODAL HISTORIAL Y DETALLES DEL CLIENTE (SUPERVISOR) - ULTRA COMPACTO (previo en e841bf8) */}
             <AnimatePresence>
-                {selectedClientHistory && (
+                {selectedClientHistory && (() => {
+                    const clientDetailPct = getClientDetailProgress(selectedClientHistory);
+                    const clientPctStyles = getProgressStyles(clientDetailPct);
+                    const avalDetailPct = getAvalDetailProgress(selectedClientHistory);
+                    const avalPctStyles = getProgressStyles(avalDetailPct);
+                    const modalAvalList = (selectedClientHistory.avales && selectedClientHistory.avales.length > 0)
+                        ? selectedClientHistory.avales
+                        : [{
+                            name: selectedClientHistory.avalName,
+                            address: selectedClientHistory.avalAddress,
+                            cellphone: selectedClientHistory.avalCellphone,
+                            facadeUrl: selectedClientHistory.avalFacadeUrl,
+                            photoUrl: selectedClientHistory.avalPhotoUrl,
+                            latitude: selectedClientHistory.avalLatitude,
+                            longitude: selectedClientHistory.avalLongitude,
+                            visitTimestamp: selectedClientHistory.avalVisitTimestamp,
+                            guarantees: []
+                        }];
+                    const clientVisitsHistory = visits
+                        .filter(v => v.clientId === selectedClientHistory.id)
+                        .sort((a, b) => b.timestamp - a.timestamp);
+                    const formattedCredit = typeof selectedClientHistory.creditAmount === 'number'
+                        ? selectedClientHistory.creditAmount.toLocaleString('es-MX')
+                        : (selectedClientHistory.creditAmount || '0');
+
+                    return (
                     <motion.div
                         initial={{ opacity: 0 }}
                         animate={{ opacity: 1 }}
                         exit={{ opacity: 0 }}
+                        onClick={() => setSelectedClientHistory(null)}
                         className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/60 p-0 sm:p-4 backdrop-blur-sm"
                     >
                         <motion.div
                             initial={{ y: "100%" }}
                             animate={{ y: 0 }}
                             exit={{ y: "100%" }}
-                            transition={{ type: "spring", damping: 25, stiffness: 200 }}
-                            className="bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl w-full max-w-lg max-h-[90vh] flex flex-col overflow-hidden"
+                            transition={{ type: "spring", damping: 25, stiffness: 220 }}
+                            onClick={(e) => e.stopPropagation()}
+                            className="bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl w-full max-w-lg max-h-[92vh] flex flex-col overflow-hidden"
                         >
-                            {/* Header Compacto */}
-                            <div className="p-4 bg-slate-50 border-b border-slate-100 flex items-center justify-between">
-                                <div className="flex items-center gap-3">
-                                    <div className="w-10 h-10 bg-indigo-600 rounded-xl flex items-center justify-center text-white shadow-md">
-                                        <User className="w-5 h-5" />
-                                    </div>
+                            {/* Sticky Compact Header */}
+                            <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-100 flex items-center justify-between gap-2 flex-shrink-0">
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                    {selectedClientHistory.clientPhotoUrl ? (
+                                        <div
+                                            onClick={() => setFullPhotoUrl(selectedClientHistory.clientPhotoUrl || null)}
+                                            className="w-9 h-9 rounded-xl overflow-hidden border border-slate-200 flex-shrink-0 cursor-pointer shadow-xs"
+                                        >
+                                            <CachedImage src={selectedClientHistory.clientPhotoUrl} className="w-full h-full object-cover" />
+                                        </div>
+                                    ) : (
+                                        <div className="w-9 h-9 bg-indigo-600 rounded-xl flex items-center justify-center text-white shadow-xs flex-shrink-0">
+                                            <User className="w-4 h-4" />
+                                        </div>
+                                    )}
                                     <div className="min-w-0">
-                                        <h3 className="text-sm font-black text-slate-900 uppercase tracking-tight truncate max-w-[200px]">
+                                        <h3 className="text-[13px] font-black text-slate-900 uppercase tracking-tight truncate">
                                             {selectedClientHistory.name}
                                         </h3>
-                                        <p className="text-[9px] font-bold text-slate-400 font-mono tracking-tighter uppercase flex items-center gap-1">
-                                            <Hash className="w-2.5 h-2.5" /> {selectedClientHistory.id.slice(-8)}
+                                        <p className="text-[9px] font-bold text-slate-400 font-mono uppercase flex items-center gap-1.5">
+                                            <span>{selectedClientHistory.id}</span>
+                                            {selectedClientHistory.isArchived && (
+                                                <span className="px-1 py-0.5 bg-rose-100 text-rose-700 rounded text-[7px] font-black leading-none border border-rose-200">
+                                                    Archivado
+                                                </span>
+                                            )}
                                         </p>
                                     </div>
                                 </div>
-                                <div className="flex items-center gap-1.5">
+                                <div className="flex items-center gap-1 flex-shrink-0">
                                     {selectedClientHistory.isArchived && (supervisor.canArchiveClients || supervisor.canEditClients) && (
                                         <button
                                             onClick={() => handleUnarchiveClient(selectedClientHistory)}
-                                            className="px-2.5 py-2 text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 transition-colors flex items-center gap-1 text-[9px] font-black uppercase"
+                                            className="px-2 py-1.5 text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 transition-colors flex items-center gap-1 text-[8.5px] font-black uppercase"
                                             title="Desarchivar y mover al ciclo actual"
                                         >
-                                            <RefreshCw className="w-3.5 h-3.5" /> Desarchivar
+                                            <RefreshCw className="w-3 h-3" /> Desarchivar
                                         </button>
                                     )}
                                     {supervisor.canEditClients && (
                                         <button
                                             onClick={() => openEditModal(selectedClientHistory)}
-                                            className="p-2 text-indigo-600 bg-indigo-50 rounded-lg hover:bg-indigo-100 transition-colors"
+                                            className="p-1.5 text-indigo-600 bg-indigo-50 border border-indigo-100 rounded-lg hover:bg-indigo-100 transition-colors"
+                                            title="Editar cliente"
                                         >
                                             <Pencil className="w-4 h-4" />
                                         </button>
                                     )}
-                                    <button onClick={() => setSelectedClientHistory(null)} className="p-2 text-slate-400 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors">
+                                    <button
+                                        onClick={() => setSelectedClientHistory(null)}
+                                        className="p-1.5 text-slate-400 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors"
+                                        title="Cerrar"
+                                    >
                                         <X className="w-4 h-4" />
                                     </button>
                                 </div>
                             </div>
 
-                            <div className="overflow-y-auto flex-1 p-4 space-y-4">
-                                {/* SECCIÓN CLIENTE */}
-                                <div className="space-y-4 bg-gradient-to-br from-indigo-50/70 via-purple-50/40 to-pink-50/30 p-5 rounded-[2rem] border border-indigo-200/80 shadow-sm">
-                                    <h3 className="text-xs font-black text-indigo-900 uppercase tracking-wider flex items-center justify-between w-full border-b border-indigo-100 pb-2">
-                                        <span className="flex items-center gap-1.5">
-                                            <User className="w-4 h-4 text-indigo-600" /> DATOS DEL CLIENTE
+                            <div className="overflow-y-auto flex-1 p-3 space-y-2.5">
+                                {/* SECCIÓN CLIENTE COMPACTA */}
+                                <div className="p-3 rounded-2xl bg-indigo-50/50 border border-indigo-100 space-y-2">
+                                    <div className="flex items-center justify-between border-b border-indigo-100/80 pb-1.5">
+                                        <span className="text-[10px] font-black text-indigo-900 uppercase tracking-wider flex items-center gap-1">
+                                            <User className="w-3.5 h-3.5 text-indigo-600" /> Cliente
                                         </span>
-                                        {(() => {
-                                            const pct = getClientDetailProgress(selectedClientHistory);
-                                            const styles = getProgressStyles(pct);
-                                            return (
-                                                <span className={`flex items-center gap-2 border px-2 py-0.5 rounded-full text-[8px] font-black transition-colors ${styles.pill}`}>
-                                                    <span className={`w-20 h-1 rounded-full overflow-hidden block ${styles.barBg}`}>
-                                                        <span className={`h-full block transition-all duration-300 ${styles.barFill}`} style={{ width: `${pct}%` }}></span>
-                                                    </span>
-                                                    {pct}%
-                                                </span>
-                                            );
-                                        })()}
-                                    </h3>
+                                        <span className={`flex items-center gap-1.5 border px-2 py-0.5 rounded-full text-[8px] font-black ${clientPctStyles.pill}`}>
+                                            <span className={`w-14 h-1 rounded-full overflow-hidden block ${clientPctStyles.barBg}`}>
+                                                <span className={`h-full block ${clientPctStyles.barFill}`} style={{ width: `${clientDetailPct}%` }} />
+                                            </span>
+                                            {clientDetailPct}%
+                                        </span>
+                                    </div>
 
-                                    {/* Quick Data Grid */}
-                                    <div className="grid grid-cols-2 gap-3">
-                                        <div className="p-3 bg-white/80 backdrop-blur-sm rounded-xl border border-indigo-100 flex flex-col">
-                                            <span className="text-[8px] font-black text-slate-400 uppercase tracking-widest mb-1 flex items-center gap-1"><DollarSign className="w-2.5 h-2.5 text-indigo-500" /> Crédito</span>
-                                            <span className="text-sm font-black text-slate-900">${selectedClientHistory.creditAmount}</span>
+                                    {/* Crédito & Celular unidos en 1 barra */}
+                                    <div className="grid grid-cols-2 divide-x divide-slate-100 bg-white rounded-xl border border-indigo-100/80 overflow-hidden">
+                                        <div className="px-2.5 py-1.5 flex items-center justify-between gap-1">
+                                            <span className="text-[8px] font-black text-slate-400 uppercase flex items-center gap-0.5">
+                                                <DollarSign className="w-2.5 h-2.5 text-indigo-500" /> Crédito
+                                            </span>
+                                            <span className="text-xs font-black text-slate-900 tabular-nums">${formattedCredit}</span>
                                         </div>
-                                        <div className="p-3 bg-white/80 backdrop-blur-sm rounded-xl border border-indigo-100 flex flex-col">
-                                            <span className="text-[8px] font-black text-slate-400 uppercase tracking-widest mb-1 flex items-center gap-1"><Smartphone className="w-2.5 h-2.5 text-indigo-500" /> Celular</span>
+                                        <div className="px-2.5 py-1.5 flex items-center justify-between gap-1 min-w-0">
+                                            <span className="text-[8px] font-black text-slate-400 uppercase flex items-center gap-0.5 flex-shrink-0">
+                                                <Smartphone className="w-2.5 h-2.5 text-indigo-500" /> Cel
+                                            </span>
                                             {selectedClientHistory.cellphone ? (
-                                                <a href={`tel:${selectedClientHistory.cellphone}`} className="text-sm font-black text-indigo-600 hover:underline truncate">
+                                                <a href={`tel:${selectedClientHistory.cellphone}`} className="text-[11px] font-black font-mono text-indigo-600 hover:underline truncate">
                                                     {selectedClientHistory.cellphone}
                                                 </a>
                                             ) : (
-                                                <span className="text-sm font-black text-slate-900 truncate">N/A</span>
+                                                <span className="text-[10px] font-bold text-slate-400">N/A</span>
                                             )}
                                         </div>
                                     </div>
 
-                                    {/* Domicilio Section */}
-                                    <div className="space-y-1">
-                                        <div className="flex items-center justify-between px-1">
-                                            <p className="text-[8px] font-black text-slate-400 uppercase tracking-widest flex items-center gap-1.5"><MapPin className="w-2.5 h-2.5 text-indigo-500" /> Domicilio</p>
-                                            {selectedClientHistory.latitude && (
-                                                <a
-                                                    href={`https://www.google.com/maps/search/?api=1&query=${selectedClientHistory.latitude},${selectedClientHistory.longitude}`}
-                                                    target="_blank"
-                                                    className="text-[8px] font-black text-indigo-600 uppercase hover:underline"
-                                                >
-                                                    Ver en GPS
-                                                </a>
-                                            )}
-                                        </div>
-                                        <div className="p-3 bg-white/80 backdrop-blur-sm border border-indigo-100 rounded-xl">
-                                            <p className="text-[11px] font-bold text-slate-700 uppercase leading-relaxed">
-                                                {selectedClientHistory.address || 'SIN REGISTRO'}
+                                    {/* Domicilio inline + GPS */}
+                                    <div className="px-2.5 py-1.5 bg-white rounded-xl border border-indigo-100/80 flex items-center justify-between gap-2">
+                                        <div className="flex items-start gap-1.5 min-w-0 flex-1">
+                                            <MapPin className="w-3 h-3 text-indigo-500 flex-shrink-0 mt-0.5" />
+                                            <p className={`text-[10px] uppercase leading-snug ${selectedClientHistory.address ? 'font-bold text-slate-700' : 'italic text-slate-400'}`}>
+                                                {selectedClientHistory.address || 'Sin domicilio'}
                                             </p>
                                         </div>
+                                        {selectedClientHistory.latitude && (
+                                            <a
+                                                href={`https://www.google.com/maps/search/?api=1&query=${selectedClientHistory.latitude},${selectedClientHistory.longitude}`}
+                                                target="_blank"
+                                                className="flex-shrink-0 inline-flex items-center gap-1 px-2 py-1 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 rounded-lg text-[8px] font-black uppercase border border-indigo-100"
+                                            >
+                                                <Navigation className="w-2.5 h-2.5" /> GPS
+                                            </a>
+                                        )}
                                     </div>
 
-                                    {/* Inventory Section */}
-                                    <div className="space-y-1">
-                                        <p className="text-[8px] font-black text-slate-400 uppercase tracking-widest flex items-center gap-1.5 px-1"><Package className="w-2.5 h-2.5 text-green-500" /> Garantías ({countEffectiveGuarantees(selectedClientHistory.guarantees)})</p>
-                                        <div className="flex flex-wrap gap-1.5">
-                                            {selectedClientHistory.guarantees?.length === 0 ? (
-                                                <span className="text-[9px] text-slate-400 italic px-1">Sin garantías</span>
-                                            ) : (
-                                                selectedClientHistory.guarantees?.map((g, gi) => (
-                                                    <span key={gi} className="px-2 py-0.5 bg-emerald-50 border border-emerald-100 text-[9px] font-bold text-emerald-700 rounded-md uppercase tracking-tight">
-                                                        {g.description}
-                                                    </span>
-                                                ))
-                                            )}
-                                        </div>
+                                    {/* Garantías compactas */}
+                                    <div className="flex items-start gap-1.5 flex-wrap px-0.5">
+                                        <span className="text-[8px] font-black text-slate-500 uppercase flex items-center gap-1 py-0.5 flex-shrink-0">
+                                            <Package className="w-2.5 h-2.5 text-emerald-600" />
+                                            Gar. ({countEffectiveGuarantees(selectedClientHistory.guarantees)}):
+                                        </span>
+                                        {!selectedClientHistory.guarantees || selectedClientHistory.guarantees.length === 0 ? (
+                                            <span className="text-[9px] text-slate-400 italic py-0.5">Sin garantías</span>
+                                        ) : (
+                                            selectedClientHistory.guarantees.map((g, gi) => (
+                                                <span key={gi} className="px-1.5 py-0.5 bg-emerald-50 border border-emerald-200/70 text-[8.5px] font-bold text-emerald-800 rounded uppercase leading-none">
+                                                    {g.description}
+                                                </span>
+                                            ))
+                                        )}
                                     </div>
 
-                                    {/* Media Section: Photos in 2 columns */}
+                                    {/* Fotos compactas respetando proporción original */}
                                     {(requireFacade || requireClientPhoto) && (
-                                        <div className="grid grid-cols-2 gap-3">
+                                        <div className="flex flex-wrap items-start gap-2">
                                             {requireFacade && (
-                                                <div className="space-y-1.5">
-                                                    <div className="flex justify-between items-center px-1">
-                                                        <p className="text-[8px] font-black text-slate-400 uppercase tracking-widest">Fachada</p>
+                                                <div className="relative inline-flex flex-col rounded-xl overflow-hidden border border-indigo-100 bg-white shadow-2xs min-w-[80px] max-w-full">
+                                                    <div className="flex items-center justify-between gap-2 px-2 py-1 bg-slate-50/90 border-b border-indigo-50 whitespace-nowrap">
+                                                        <span className="text-[7px] font-black text-slate-500 uppercase leading-none">Fachada</span>
                                                         {supervisor.canEditPhotos && (
-                                                            <label className="cursor-pointer text-[8px] font-black text-indigo-600 uppercase">
+                                                            <label
+                                                                onClick={(e) => e.stopPropagation()}
+                                                                className="text-[7px] font-black text-indigo-600 hover:underline uppercase leading-none cursor-pointer"
+                                                            >
                                                                 Editar
                                                                 <input type="file" accept="image/*" capture="environment" className="hidden" onChange={(e) => e.target.files?.[0] && handleUpdatePhoto(selectedClientHistory.id, 'facadeUrl', e.target.files[0])} />
                                                             </label>
                                                         )}
                                                     </div>
                                                     <div
-                                                        className="aspect-video rounded-xl overflow-hidden border border-indigo-100 bg-white/80 backdrop-blur-sm cursor-pointer relative"
-                                                        onClick={() => setFullPhotoUrl(selectedClientHistory.facadeUrl || null)}
+                                                        className={`relative flex items-center justify-center bg-slate-50/60 ${selectedClientHistory.facadeUrl ? 'cursor-pointer' : 'w-[96px] h-[72px]'}`}
+                                                        onClick={() => selectedClientHistory.facadeUrl && setFullPhotoUrl(selectedClientHistory.facadeUrl || null)}
                                                     >
-                                                        {isUploading && <div className="absolute inset-0 bg-white/60 z-10 flex items-center justify-center"><Loader2 className="w-4 h-4 animate-spin text-indigo-600" /></div>}
+                                                        {isUploading && <div className="absolute inset-0 bg-white/60 z-20 flex items-center justify-center"><Loader2 className="w-4 h-4 animate-spin text-indigo-600" /></div>}
                                                         {selectedClientHistory.facadeUrl ? (
-                                                            <CachedImage src={selectedClientHistory.facadeUrl} className="w-full h-full object-cover" />
+                                                            <CachedImage
+                                                                src={selectedClientHistory.facadeUrl}
+                                                                preserveAspect
+                                                                imgClassName="max-h-28 max-w-[148px] w-auto h-auto object-contain"
+                                                            />
                                                         ) : (
-                                                            <div className="w-full h-full flex items-center justify-center text-slate-300"><Home className="w-6 h-6" /></div>
+                                                            <div className="flex flex-col items-center justify-center text-slate-300 gap-0.5">
+                                                                <Home className="w-5 h-5" />
+                                                                <span className="text-[7px] font-black uppercase">Sin fachada</span>
+                                                            </div>
                                                         )}
                                                     </div>
                                                 </div>
                                             )}
                                             {requireClientPhoto && (
-                                                <div className="space-y-1.5">
-                                                    <div className="flex justify-between items-center px-1">
-                                                        <p className="text-[8px] font-black text-slate-400 uppercase tracking-widest">Cliente</p>
+                                                <div className="relative inline-flex flex-col rounded-xl overflow-hidden border border-indigo-100 bg-white shadow-2xs min-w-[80px] max-w-full">
+                                                    <div className="flex items-center justify-between gap-2 px-2 py-1 bg-slate-50/90 border-b border-indigo-50 whitespace-nowrap">
+                                                        <span className="text-[7px] font-black text-slate-500 uppercase leading-none">Cliente</span>
                                                         {supervisor.canEditPhotos && (
-                                                            <label className="cursor-pointer text-[8px] font-black text-indigo-600 uppercase">
+                                                            <label
+                                                                onClick={(e) => e.stopPropagation()}
+                                                                className="text-[7px] font-black text-indigo-600 hover:underline uppercase leading-none cursor-pointer"
+                                                            >
                                                                 Editar
                                                                 <input type="file" accept="image/*" capture="environment" className="hidden" onChange={(e) => e.target.files?.[0] && handleUpdatePhoto(selectedClientHistory.id, 'clientPhotoUrl', e.target.files[0])} />
                                                             </label>
                                                         )}
                                                     </div>
                                                     <div
-                                                        className="aspect-video rounded-xl overflow-hidden border border-indigo-100 bg-white/80 backdrop-blur-sm cursor-pointer relative"
-                                                        onClick={() => setFullPhotoUrl(selectedClientHistory.clientPhotoUrl || null)}
+                                                        className={`relative flex items-center justify-center bg-slate-50/60 ${selectedClientHistory.clientPhotoUrl ? 'cursor-pointer' : 'w-[96px] h-[72px]'}`}
+                                                        onClick={() => selectedClientHistory.clientPhotoUrl && setFullPhotoUrl(selectedClientHistory.clientPhotoUrl || null)}
                                                     >
-                                                        {isUploading && <div className="absolute inset-0 bg-white/60 z-10 flex items-center justify-center"><Loader2 className="w-4 h-4 animate-spin text-indigo-600" /></div>}
+                                                        {isUploading && <div className="absolute inset-0 bg-white/60 z-20 flex items-center justify-center"><Loader2 className="w-4 h-4 animate-spin text-indigo-600" /></div>}
                                                         {selectedClientHistory.clientPhotoUrl ? (
-                                                            <CachedImage src={selectedClientHistory.clientPhotoUrl} className="w-full h-full object-cover" />
+                                                            <CachedImage
+                                                                src={selectedClientHistory.clientPhotoUrl}
+                                                                preserveAspect
+                                                                imgClassName="max-h-28 max-w-[148px] w-auto h-auto object-contain"
+                                                            />
                                                         ) : (
-                                                            <div className="w-full h-full flex items-center justify-center text-slate-300"><User className="w-6 h-6" /></div>
+                                                            <div className="flex flex-col items-center justify-center text-slate-300 gap-0.5">
+                                                                <User className="w-5 h-5" />
+                                                                <span className="text-[7px] font-black uppercase">Sin foto</span>
+                                                            </div>
                                                         )}
                                                     </div>
                                                 </div>
@@ -6039,238 +6102,222 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                                         </div>
                                     )}
 
-                                    {/* Comments Display & Action */}
-                                    <div className="space-y-2 pt-2 border-t border-indigo-100/40">
-                                        <div className="flex justify-between items-center px-1">
-                                            <p className="text-[8px] font-black text-slate-400 uppercase tracking-widest flex items-center gap-1"><MessageSquare className="w-2.5 h-2.5 text-amber-500" /> Comentarios Extras</p>
-                                            <button
-                                                onClick={() => { setClientComments(selectedClientHistory.comments || ''); setShowCommentsModal(selectedClientHistory); }}
-                                                className="text-[8px] font-black text-indigo-600 uppercase hover:underline"
-                                            >
-                                                Editar
-                                            </button>
+                                    {/* Comentarios compactos */}
+                                    <div className={`px-2.5 py-1.5 rounded-xl border flex items-start justify-between gap-2 ${selectedClientHistory.comments ? 'bg-amber-50/80 border-amber-200/80' : 'bg-white/70 border-dashed border-indigo-100'}`}>
+                                        <div className="flex items-start gap-1.5 min-w-0 flex-1">
+                                            <MessageSquare className="w-3 h-3 text-amber-500 flex-shrink-0 mt-0.5" />
+                                            <p className={`text-[9.5px] leading-snug ${selectedClientHistory.comments ? 'font-bold text-amber-900 uppercase' : 'italic text-slate-400'}`}>
+                                                {selectedClientHistory.comments ? `"${selectedClientHistory.comments}"` : 'Sin comentarios'}
+                                            </p>
                                         </div>
-                                        {selectedClientHistory.comments ? (
-                                            <div className="p-3 bg-amber-50/50 rounded-xl border border-dashed border-amber-200">
-                                                <p className="text-[10px] font-bold text-amber-900 uppercase leading-relaxed">
-                                                    "{selectedClientHistory.comments}"
-                                                </p>
-                                            </div>
-                                        ) : (
-                                            <p className="text-[9px] text-slate-400 italic px-1">Sin comentarios</p>
-                                        )}
+                                        <button
+                                            onClick={() => { setClientComments(selectedClientHistory.comments || ''); setShowCommentsModal(selectedClientHistory); }}
+                                            className="flex-shrink-0 text-[8px] font-black text-indigo-600 uppercase hover:underline"
+                                        >
+                                            Editar
+                                        </button>
                                     </div>
                                 </div>
 
-                                {/* SECCIÓN AVAL */}
-                                <div className="space-y-4 bg-gradient-to-br from-blue-50/70 via-sky-50/40 to-indigo-50/30 p-5 rounded-[2rem] border border-blue-200/80 shadow-sm">
-                                    <h3 className="text-xs font-black text-blue-900 uppercase tracking-wider flex items-center justify-between w-full border-b border-blue-100 pb-2">
-                                        <span className="flex items-center gap-1.5">
-                                            <Users className="w-4 h-4 text-blue-600" /> DATOS DEL AVAL
+                                {/* SECCIÓN AVALES COMPACTA */}
+                                <div className="p-3 rounded-2xl bg-blue-50/40 border border-blue-100 space-y-2">
+                                    <div className="flex items-center justify-between border-b border-blue-100/80 pb-1.5">
+                                        <span className="text-[10px] font-black text-blue-900 uppercase tracking-wider flex items-center gap-1">
+                                            <Users className="w-3.5 h-3.5 text-blue-600" /> Avales ({modalAvalList.length})
                                         </span>
-                                        {(() => {
-                                            const pct = getAvalDetailProgress(selectedClientHistory);
-                                            const styles = getProgressStyles(pct);
-                                            return (
-                                                <span className={`flex items-center gap-2 border px-2 py-0.5 rounded-full text-[8px] font-black transition-colors ${styles.pill}`}>
-                                                    <span className={`w-20 h-1 rounded-full overflow-hidden block ${styles.barBg}`}>
-                                                        <span className={`h-full block transition-all duration-300 ${styles.barFill}`} style={{ width: `${pct}%` }}></span>
-                                                    </span>
-                                                    {pct}%
-                                                </span>
-                                            );
-                                        })()}
-                                    </h3>
+                                        <span className={`flex items-center gap-1.5 border px-2 py-0.5 rounded-full text-[8px] font-black ${avalPctStyles.pill}`}>
+                                            <span className={`w-14 h-1 rounded-full overflow-hidden block ${avalPctStyles.barBg}`}>
+                                                <span className={`h-full block ${avalPctStyles.barFill}`} style={{ width: `${avalDetailPct}%` }} />
+                                            </span>
+                                            {avalDetailPct}%
+                                        </span>
+                                    </div>
 
-                                    <div className="space-y-3">
-                                        {(selectedClientHistory.avales && selectedClientHistory.avales.length > 0
-                                            ? selectedClientHistory.avales
-                                            : [{
-                                                name: selectedClientHistory.avalName,
-                                                address: selectedClientHistory.avalAddress,
-                                                cellphone: selectedClientHistory.avalCellphone,
-                                                facadeUrl: selectedClientHistory.avalFacadeUrl,
-                                                photoUrl: selectedClientHistory.avalPhotoUrl,
-                                                latitude: selectedClientHistory.avalLatitude,
-                                                longitude: selectedClientHistory.avalLongitude,
-                                                visitTimestamp: selectedClientHistory.avalVisitTimestamp,
-                                                guarantees: []
-                                            }]
-                                        ).map((aval, idx) => (
-                                            <div key={idx} className="p-4 bg-white/85 backdrop-blur-sm border border-blue-100 rounded-xl space-y-4 shadow-sm">
-                                                <div className="flex justify-between items-start border-b border-blue-100 pb-2">
-                                                    <div className="min-w-0 pr-2">
-                                                        <p className="text-[11px] font-black text-slate-900 uppercase truncate mb-0.5">{aval.name || 'NO REGISTRADO'}</p>
-                                                        <div className="flex items-center gap-2">
-                                                            {aval.cellphone ? (
-                                                                <a href={`tel:${aval.cellphone}`} className="text-[9px] font-black text-blue-600 bg-blue-50 hover:bg-blue-100 px-1.5 py-0.5 rounded uppercase transition-colors">
-                                                                    {aval.cellphone}
+                                    <div className="space-y-2">
+                                        {modalAvalList.map((aval, idx) => {
+                                            const resolved = resolveAvalPhotos(aval.name, aval.facadeUrl, aval.photoUrl);
+                                            const displayFacade = resolved.facadeUrl;
+                                            const displayPhoto = resolved.photoUrl;
+                                            return (
+                                                <div key={idx} className="p-2.5 bg-white border border-blue-100/80 rounded-xl space-y-1.5 shadow-2xs">
+                                                    {/* Header aval */}
+                                                    <div className="flex items-center justify-between gap-2">
+                                                        <div className="min-w-0 flex-1">
+                                                            <div className="flex items-center gap-1.5">
+                                                                <p className="text-[11px] font-black text-slate-900 uppercase truncate">{aval.name || 'NO REGISTRADO'}</p>
+                                                                {aval.visitTimestamp && (
+                                                                    <span className="flex-shrink-0 text-[7.5px] font-black text-emerald-700 bg-emerald-50 border border-emerald-200 px-1 py-0.5 rounded leading-none flex items-center gap-0.5">
+                                                                        <CheckCircle className="w-2.5 h-2.5" /> OK
+                                                                    </span>
+                                                                )}
+                                                            </div>
+                                                        </div>
+                                                        <div className="flex items-center gap-1 flex-shrink-0">
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => {
+                                                                    setTargetAvalClient(selectedClientHistory);
+                                                                    setSelectedAvalIndex(idx);
+                                                                    setSelectedClientHistory(null);
+                                                                    setView('aval_visit');
+                                                                }}
+                                                                className="px-2 py-1 text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-lg border border-indigo-100 flex items-center gap-1 text-[8px] font-black uppercase active:scale-95"
+                                                                title="Supervisar / Visitar Aval y Garantías"
+                                                            >
+                                                                <UserCheck className="w-3 h-3" /> Visitar
+                                                            </button>
+                                                            {aval.latitude && (
+                                                                <a
+                                                                    href={`https://www.google.com/maps/search/?api=1&query=${aval.latitude},${aval.longitude}`}
+                                                                    target="_blank"
+                                                                    className="p-1 text-blue-600 bg-blue-50 hover:bg-blue-100 rounded-lg border border-blue-100"
+                                                                    title="Ver ubicación del aval"
+                                                                >
+                                                                    <Navigation className="w-3 h-3" />
                                                                 </a>
-                                                            ) : (
-                                                                <span className="text-[9px] font-bold text-slate-400 bg-slate-50 px-1.5 py-0.5 rounded uppercase">S/N</span>
                                                             )}
-                                                            {aval.visitTimestamp && <span className="text-[8px] font-black text-emerald-600 flex items-center gap-0.5"><CheckCircle className="w-2.5 h-2.5" /> VERIFICADO</span>}
                                                         </div>
                                                     </div>
-                                                    <div className="flex items-center gap-2">
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => {
-                                                                setTargetAvalClient(selectedClientHistory);
-                                                                setSelectedAvalIndex(idx);
-                                                                setSelectedClientHistory(null);
-                                                                setView('aval_visit');
-                                                            }}
-                                                            className="p-2 text-indigo-600 bg-indigo-50 hover:bg-indigo-100 rounded-lg transition-colors border border-indigo-100 flex items-center gap-1 text-[9px] font-black uppercase shadow-xs active:scale-95"
-                                                            title="Supervisar / Visitar Aval y Garantías"
-                                                        >
-                                                            <UserCheck className="w-3.5 h-3.5" /> Visitar / Garantías
-                                                        </button>
-                                                        {aval.latitude && (
-                                                            <a
-                                                                href={`https://www.google.com/maps/search/?api=1&query=${aval.latitude},${aval.longitude}`}
-                                                                target="_blank"
-                                                                className="p-2 text-blue-600 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors border border-blue-100"
-                                                            >
-                                                                <Navigation className="w-3.5 h-3.5" />
+
+                                                    {/* Domicilio + Teléfono en línea */}
+                                                    <div className="flex items-center justify-between gap-2 text-[9.5px]">
+                                                        <div className="flex items-start gap-1 min-w-0 flex-1 text-slate-600">
+                                                            <MapPin className="w-3 h-3 text-blue-400 flex-shrink-0 mt-0.5" />
+                                                            <span className={`uppercase leading-snug ${aval.address ? 'font-semibold' : 'italic text-slate-400'}`}>
+                                                                {aval.address || 'Sin domicilio'}
+                                                            </span>
+                                                        </div>
+                                                        {aval.cellphone ? (
+                                                            <a href={`tel:${aval.cellphone}`} className="flex-shrink-0 text-[9px] font-mono font-black text-blue-700 bg-blue-50 hover:bg-blue-100 px-1.5 py-0.5 rounded border border-blue-100">
+                                                                {aval.cellphone}
                                                             </a>
+                                                        ) : (
+                                                            <span className="flex-shrink-0 text-[8px] font-bold text-slate-400 bg-slate-50 px-1.5 py-0.5 rounded uppercase">S/N</span>
                                                         )}
                                                     </div>
-                                                </div>
 
-                                                {/* Aval Address */}
-                                                <div className="space-y-1">
-                                                    <p className="text-[8px] font-black text-slate-400 uppercase tracking-widest flex items-center gap-1.5 px-1"><MapPin className="w-2.5 h-2.5 text-blue-500" /> Domicilio</p>
-                                                    <div className="p-3 bg-white/80 backdrop-blur-sm border border-blue-100 rounded-xl">
-                                                        <p className="text-[10px] font-bold text-slate-700 uppercase leading-relaxed">
-                                                            {aval.address || 'SIN REGISTRO'}
-                                                        </p>
-                                                    </div>
-                                                </div>
-
-                                                {/* Aval Guarantees */}
-                                                <div className="space-y-1">
-                                                    <p className="text-[8px] font-black text-slate-400 uppercase tracking-widest flex items-center gap-1.5 px-1"><Package className="w-2.5 h-2.5 text-green-500" /> Garantías ({countEffectiveGuarantees(aval.guarantees)})</p>
-                                                    <div className="flex flex-wrap gap-1.5">
+                                                    {/* Garantías aval compactas */}
+                                                    <div className="flex items-start gap-1 flex-wrap">
+                                                        <span className="text-[8px] font-black text-slate-500 uppercase flex items-center gap-0.5 py-0.5 flex-shrink-0">
+                                                            <Package className="w-2.5 h-2.5 text-emerald-600" />
+                                                            Gar. ({countEffectiveGuarantees(aval.guarantees)}):
+                                                        </span>
                                                         {!aval.guarantees || aval.guarantees.length === 0 ? (
-                                                            <span className="text-[9px] text-slate-400 italic px-1">Sin garantías</span>
+                                                            <span className="text-[8.5px] text-slate-400 italic py-0.5">Sin garantías</span>
                                                         ) : (
                                                             aval.guarantees.map((g, gi) => (
-                                                                <span key={gi} className="px-2 py-0.5 bg-emerald-50 border border-emerald-100 text-[9px] font-bold text-emerald-700 rounded-md uppercase tracking-tight">
+                                                                <span key={gi} className="px-1.5 py-0.5 bg-emerald-50 border border-emerald-200/70 text-[8.5px] font-bold text-emerald-800 rounded uppercase leading-none">
                                                                     {typeof g === 'string' ? g : (g?.description || '')}
                                                                 </span>
                                                             ))
                                                         )}
                                                     </div>
-                                                </div>
 
-                                                {/* Photos in 2 columns for Aval */}
-                                                {(() => {
-                                                    const resolved = resolveAvalPhotos(aval.name, aval.facadeUrl, aval.photoUrl);
-                                                    const displayFacade = resolved.facadeUrl;
-                                                    const displayPhoto = resolved.photoUrl;
-
-                                                    return (displayFacade || displayPhoto) ? (
-                                                        <div className="grid grid-cols-2 gap-3 pt-2">
-                                                            {displayFacade ? (
-                                                                <div className="space-y-1.5">
-                                                                    <div className="flex justify-between items-center px-1">
-                                                                        <p className="text-[8px] font-black text-slate-400 uppercase tracking-widest px-1">Fachada</p>
-                                                                        {supervisor.canEditPhotos && (
-                                                                            <label className="cursor-pointer text-[8px] font-black text-blue-600 uppercase hover:underline">
-                                                                                Editar
-                                                                                <input type="file" accept="image/*" capture="environment" className="hidden" onChange={(e) => e.target.files?.[0] && handleUpdatePhoto(selectedClientHistory.id, 'avalFacadeUrl', e.target.files[0], idx)} />
-                                                                            </label>
-                                                                        )}
-                                                                    </div>
-                                                                    <div
-                                                                        className="aspect-video rounded-xl overflow-hidden border border-blue-100 bg-white/80 backdrop-blur-sm cursor-pointer"
-                                                                        onClick={() => setFullPhotoUrl(displayFacade || null)}
-                                                                    >
-                                                                        <CachedImage src={displayFacade} className="w-full h-full object-cover" />
-                                                                    </div>
+                                                    {/* Fotos compactas respetando proporción original */}
+                                                    {(displayFacade || displayPhoto) ? (
+                                                        <div className="flex flex-wrap items-start gap-2 pt-0.5">
+                                                            <div className={`relative inline-flex flex-col rounded-lg overflow-hidden border bg-white min-w-[78px] max-w-full ${displayFacade ? 'border-blue-100 shadow-2xs' : 'border-dashed border-slate-200'}`}>
+                                                                <div className="flex items-center justify-between gap-2 px-1.5 py-0.5 bg-slate-50/90 border-b border-blue-50 whitespace-nowrap">
+                                                                    <span className="text-[6.5px] font-black text-slate-500 uppercase leading-none">Fachada</span>
+                                                                    {supervisor.canEditPhotos && (
+                                                                        <label onClick={(e) => e.stopPropagation()} className="text-[6.5px] font-black text-blue-600 hover:underline uppercase leading-none cursor-pointer">
+                                                                            Editar
+                                                                            <input type="file" accept="image/*" capture="environment" className="hidden" onChange={(e) => e.target.files?.[0] && handleUpdatePhoto(selectedClientHistory.id, 'avalFacadeUrl', e.target.files[0], idx)} />
+                                                                        </label>
+                                                                    )}
                                                                 </div>
-                                                            ) : (
-                                                                <div className="space-y-1.5 opacity-50">
-                                                                    <p className="text-[8px] font-black text-slate-400 uppercase tracking-widest px-1">Fachada</p>
-                                                                    <div className="aspect-video rounded-xl border-2 border-dashed border-slate-200 flex items-center justify-center text-[9px] font-black text-slate-300 uppercase">
-                                                                        Sin Fachada
-                                                                    </div>
+                                                                <div
+                                                                    className={`flex items-center justify-center bg-slate-50/60 ${displayFacade ? 'cursor-pointer' : 'w-[84px] h-[64px]'}`}
+                                                                    onClick={() => displayFacade && setFullPhotoUrl(displayFacade)}
+                                                                >
+                                                                    {displayFacade ? (
+                                                                        <CachedImage
+                                                                            src={displayFacade}
+                                                                            preserveAspect
+                                                                            imgClassName="max-h-24 max-w-[144px] w-auto h-auto object-contain"
+                                                                        />
+                                                                    ) : (
+                                                                        <span className="text-[7px] font-black text-slate-300 uppercase">Sin fachada</span>
+                                                                    )}
                                                                 </div>
-                                                            )}
-                                                            {displayPhoto ? (
-                                                                <div className="space-y-1.5">
-                                                                    <div className="flex justify-between items-center px-1">
-                                                                        <p className="text-[8px] font-black text-slate-400 uppercase tracking-widest px-1">Persona</p>
-                                                                        {supervisor.canEditPhotos && (
-                                                                            <label className="cursor-pointer text-[8px] font-black text-blue-600 uppercase hover:underline">
-                                                                                Editar
-                                                                                <input type="file" accept="image/*" capture="environment" className="hidden" onChange={(e) => e.target.files?.[0] && handleUpdatePhoto(selectedClientHistory.id, 'avalPhotoUrl', e.target.files[0], idx)} />
-                                                                            </label>
-                                                                        )}
-                                                                    </div>
-                                                                    <div
-                                                                        className="aspect-video rounded-xl overflow-hidden border border-blue-100 bg-white/80 backdrop-blur-sm cursor-pointer"
-                                                                        onClick={() => setFullPhotoUrl(displayPhoto || null)}
-                                                                    >
-                                                                        <CachedImage src={displayPhoto} className="w-full h-full object-cover" />
-                                                                    </div>
+                                                            </div>
+                                                            <div className={`relative inline-flex flex-col rounded-lg overflow-hidden border bg-white min-w-[78px] max-w-full ${displayPhoto ? 'border-blue-100 shadow-2xs' : 'border-dashed border-slate-200'}`}>
+                                                                <div className="flex items-center justify-between gap-2 px-1.5 py-0.5 bg-slate-50/90 border-b border-blue-50 whitespace-nowrap">
+                                                                    <span className="text-[6.5px] font-black text-slate-500 uppercase leading-none">Persona</span>
+                                                                    {supervisor.canEditPhotos && (
+                                                                        <label onClick={(e) => e.stopPropagation()} className="text-[6.5px] font-black text-blue-600 hover:underline uppercase leading-none cursor-pointer">
+                                                                            Editar
+                                                                            <input type="file" accept="image/*" capture="environment" className="hidden" onChange={(e) => e.target.files?.[0] && handleUpdatePhoto(selectedClientHistory.id, 'avalPhotoUrl', e.target.files[0], idx)} />
+                                                                        </label>
+                                                                    )}
                                                                 </div>
-                                                            ) : (
-                                                                <div className="space-y-1.5 opacity-50">
-                                                                    <p className="text-[8px] font-black text-slate-400 uppercase tracking-widest px-1">Persona</p>
-                                                                    <div className="aspect-video rounded-xl border-2 border-dashed border-slate-200 flex items-center justify-center text-[9px] font-black text-slate-300 uppercase">
-                                                                        Sin Foto
-                                                                    </div>
+                                                                <div
+                                                                    className={`flex items-center justify-center bg-slate-50/60 ${displayPhoto ? 'cursor-pointer' : 'w-[84px] h-[64px]'}`}
+                                                                    onClick={() => displayPhoto && setFullPhotoUrl(displayPhoto)}
+                                                                >
+                                                                    {displayPhoto ? (
+                                                                        <CachedImage
+                                                                            src={displayPhoto}
+                                                                            preserveAspect
+                                                                            imgClassName="max-h-24 max-w-[144px] w-auto h-auto object-contain"
+                                                                        />
+                                                                    ) : (
+                                                                        <span className="text-[7px] font-black text-slate-300 uppercase">Sin foto</span>
+                                                                    )}
                                                                 </div>
-                                                            )}
+                                                            </div>
                                                         </div>
                                                     ) : (
-                                                        <div className="p-3 bg-slate-50 border border-slate-100 rounded-xl text-center">
-                                                            <p className="text-[9px] font-black text-slate-400 uppercase">Sin fotos registradas para este aval</p>
-                                                        </div>
-                                                    );
-                                                })()}
-                                            </div>
-                                        ))}
+                                                        <p className="text-[8.5px] font-bold text-slate-400 italic text-center py-0.5">Sin fotos registradas para este aval</p>
+                                                    )}
+                                                </div>
+                                            );
+                                        })}
                                     </div>
                                 </div>
 
-                                {/* Historial Section */}
-                                <div className="space-y-3 pt-2 border-t border-slate-100">
-                                    <h4 className="text-[9px] font-black text-slate-400 uppercase tracking-widest flex items-center gap-1.5 px-1"><History className="w-3 h-3 text-indigo-500" /> Historial de Visitas</h4>
-                                    <div className="space-y-2">
-                                        {visits
-                                            .filter(v => v.clientId === selectedClientHistory.id)
-                                            .sort((a, b) => b.timestamp - a.timestamp)
-                                            .slice(0, 5)
-                                            .map((v) => (
-                                                <div key={v.id} className="p-2.5 bg-slate-50 border border-slate-100 rounded-lg flex items-center justify-between">
-                                                    <div className="min-w-0 pr-3">
-                                                        <p className="text-[9px] font-black text-slate-900 uppercase truncate">{getWeekName(v.weekId)}</p>
-                                                        <p className="text-[8px] font-bold text-slate-400 uppercase">{new Date(v.timestamp).toLocaleDateString()} {new Date(v.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</p>
+                                {/* HISTORIAL DE VISITAS COMPACTO */}
+                                <div className="space-y-1.5 pt-1 border-t border-slate-100">
+                                    <h4 className="text-[9px] font-black text-slate-400 uppercase tracking-widest flex items-center gap-1 px-0.5">
+                                        <History className="w-3 h-3 text-indigo-500" /> Visitas ({clientVisitsHistory.length})
+                                    </h4>
+                                    {clientVisitsHistory.length > 0 ? (
+                                        <div className="space-y-1">
+                                            {clientVisitsHistory.slice(0, 5).map((v) => (
+                                                <div key={v.id} className="px-2.5 py-1.5 bg-slate-50 border border-slate-100 rounded-lg flex items-center justify-between gap-2">
+                                                    <div className="min-w-0">
+                                                        <p className="text-[9px] font-black text-slate-800 uppercase truncate leading-tight">{getWeekName(v.weekId)}</p>
+                                                        <p className="text-[8px] font-bold text-slate-400 uppercase">
+                                                            {new Date(v.timestamp).toLocaleDateString()} · {new Date(v.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                                                        </p>
                                                     </div>
-                                                    <div className="flex items-center gap-2">
-                                                        {v.isRenewal && <span className="text-[7px] font-black px-1.5 py-0.5 bg-amber-100 text-amber-700 rounded border border-amber-200">RENOVACIÓN</span>}
+                                                    <div className="flex items-center gap-1.5 flex-shrink-0">
+                                                        {v.isRenewal && (
+                                                            <span className="text-[7px] font-black px-1.5 py-0.5 bg-amber-100 text-amber-700 rounded border border-amber-200 leading-none">
+                                                                Renov.
+                                                            </span>
+                                                        )}
                                                         <a
                                                             href={`https://www.google.com/maps/search/?api=1&query=${v.latitude},${v.longitude}`}
                                                             target="_blank"
-                                                            className="p-1.5 bg-white border border-slate-100 rounded-md text-slate-400 hover:text-indigo-600"
+                                                            className="p-1 bg-white border border-slate-200/70 rounded-md text-slate-400 hover:text-indigo-600"
+                                                            title="Ver ubicación de visita"
                                                         >
                                                             <Navigation className="w-3 h-3" />
                                                         </a>
                                                     </div>
                                                 </div>
                                             ))}
-                                        {visits.filter(v => v.clientId === selectedClientHistory.id).length === 0 && (
-                                            <p className="text-[9px] font-bold text-slate-300 italic py-2 pr-4">Sin visitas registradas aún.</p>
-                                        )}
-                                    </div>
+                                        </div>
+                                    ) : (
+                                        <p className="text-[9px] font-bold text-slate-300 italic px-1">Sin visitas registradas aún.</p>
+                                    )}
                                 </div>
                             </div>
                         </motion.div>
                     </motion.div>
-                )}
+                    );
+                })()}
             </AnimatePresence>
 
             {/* MODAL FOTO COMPLETA */}
@@ -6287,7 +6334,10 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                     </button>
                     <CachedImage
                         src={fullPhotoUrl}
-                        className="max-w-full max-h-full object-contain rounded-lg shadow-2xl animate-in zoom-in-95 duration-300"
+                        preserveAspect
+                        onClick={(e) => e.stopPropagation()}
+                        className="rounded-lg shadow-2xl animate-in zoom-in-95 duration-300"
+                        imgClassName="max-w-[92vw] max-h-[88vh] w-auto h-auto object-contain rounded-lg"
                     />
                 </div>
             )}

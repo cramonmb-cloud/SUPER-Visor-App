@@ -4,7 +4,9 @@ import { Loader2, ImageIcon } from 'lucide-react';
 interface CachedImageProps extends React.ImgHTMLAttributes<HTMLImageElement> {
   src: string;
   className?: string;
+  imgClassName?: string;
   fallback?: React.ReactNode;
+  preserveAspect?: boolean;
 }
 
 const IMAGE_CACHE_NAME = 'visor-image-cache-v1';
@@ -27,7 +29,7 @@ const getOriginKey = (url: string): string => {
   }
 };
 
-export const CachedImage: React.FC<CachedImageProps> = ({ src, className, fallback, ...props }) => {
+export const CachedImage: React.FC<CachedImageProps> = ({ src, className, imgClassName, fallback, preserveAspect = false, ...props }) => {
   const [imgSrc, setImgSrc] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
@@ -123,6 +125,42 @@ export const CachedImage: React.FC<CachedImageProps> = ({ src, className, fallba
     );
   }
 
+  if (preserveAspect) {
+    const resolvedImgClass = imgClassName
+      ? `block transition-opacity duration-300 ${loading ? 'opacity-0' : 'opacity-100'} ${imgClassName}`
+      : `block w-auto h-auto max-w-full max-h-full object-contain transition-opacity duration-300 ${loading ? 'opacity-0' : 'opacity-100'}`;
+
+    return (
+      <div className={`relative overflow-hidden inline-flex items-center justify-center ${loading && !error ? 'min-w-[68px] min-h-[68px]' : ''} ${className || ''}`}>
+        {loading && !error && (
+          <div className="absolute inset-0 flex items-center justify-center bg-slate-50/80 z-10 animate-pulse">
+            <Loader2 className="w-4 h-4 text-indigo-400 animate-spin" />
+          </div>
+        )}
+
+        {error ? (
+          <div className="w-[68px] h-[68px] flex items-center justify-center bg-slate-100">
+            {fallback || <ImageIcon className="w-5 h-5 text-slate-300" />}
+          </div>
+        ) : imgSrc ? (
+          <img
+            {...props}
+            src={imgSrc}
+            loading="lazy"
+            decoding="async"
+            className={resolvedImgClass}
+            referrerPolicy="no-referrer"
+            onLoad={() => setLoading(false)}
+            onError={() => {
+              setError(true);
+              setLoading(false);
+            }}
+          />
+        ) : null}
+      </div>
+    );
+  }
+
   return (
     <div className={`relative overflow-hidden ${className}`}>
       {loading && (
@@ -141,7 +179,7 @@ export const CachedImage: React.FC<CachedImageProps> = ({ src, className, fallba
           src={imgSrc}
           loading="lazy"
           decoding="async"
-          className={`w-full h-full object-cover transition-opacity duration-300 ${loading ? 'opacity-0' : 'opacity-100'}`}
+          className={`w-full h-full object-cover transition-opacity duration-300 ${loading ? 'opacity-0' : 'opacity-100'} ${imgClassName || ''}`}
           referrerPolicy="no-referrer"
           onLoad={() => setLoading(false)}
           onError={() => {
