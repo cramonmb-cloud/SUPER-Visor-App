@@ -4,7 +4,7 @@ import { Supervisor, Client, Visit, Guarantee, SystemSettings, WorkWeek, Financi
 import { Scan, MapPin, Camera, Check, X, Loader2, RefreshCw, UploadCloud, Map as MapIcon, User, Clock, CheckCircle, CheckCircle2, Home, Plus, Archive, Trash2, Lock, Smartphone, DollarSign, UserCheck, Users, QrCode, ChevronDown, ChevronUp, Calendar, Hash, Phone, History, Navigation, Package, Pencil, AlertTriangle, MessageSquare, Save, Search, ShieldCheck, ShieldAlert, Monitor, Image as LucideImage, Eye, UserMinus, Maximize2 } from 'lucide-react';
 import { storage, db } from '../services/firebase';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
-import { query, collection, where, getDocs, limit } from 'firebase/firestore';
+import { query, collection, where, getDocs, limit, deleteField } from 'firebase/firestore';
 import { CachedImage } from './CachedImage';
 import { checkClientCompleteness, countEffectiveGuarantees, normalizeGuarantees } from '../utils/clientUtils';
 import { removeAccents, normalizePersonName, buildWeeksIndex, getClientLoanCycle, getClientLoanCycleIndexed, getWeekEnd, ClientLoanCycle } from '../constants';
@@ -41,33 +41,44 @@ interface SupervisorPanelProps {
 
 const compressImage = (file: File): Promise<File> => {
     return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.readAsDataURL(file);
-        reader.onload = (event) => {
-            const img = new Image();
-            img.src = event.target?.result as string;
-            img.onload = () => {
-                const elem = document.createElement('canvas');
-                const maxWidth = 1024;
+        const objectUrl = URL.createObjectURL(file);
+        const img = new Image();
+        img.onload = () => {
+            try {
+                const maxSide = 1024;
                 let width = img.width;
                 let height = img.height;
-                if (width > maxWidth) {
-                    height = Math.round((height * maxWidth) / width);
-                    width = maxWidth;
+                if (width > maxSide || height > maxSide) {
+                    const ratio = Math.min(maxSide / width, maxSide / height);
+                    width = Math.max(1, Math.round(width * ratio));
+                    height = Math.max(1, Math.round(height * ratio));
                 }
+                const elem = document.createElement('canvas');
                 elem.width = width;
                 elem.height = height;
                 const ctx = elem.getContext('2d');
-                ctx?.drawImage(img, 0, 0, width, height);
-                ctx?.canvas.toBlob((blob) => {
-                    if (!blob) { reject(new Error('Canvas is empty')); return; }
-                    const newFile = new File([blob], file.name, { type: 'image/jpeg', lastModified: Date.now() });
+                if (!ctx) {
+                    URL.revokeObjectURL(objectUrl);
+                    reject(new Error('No se pudo procesar la imagen en este dispositivo.'));
+                    return;
+                }
+                ctx.drawImage(img, 0, 0, width, height);
+                elem.toBlob((blob) => {
+                    URL.revokeObjectURL(objectUrl);
+                    if (!blob) { reject(new Error('La imagen resultante está vacía.')); return; }
+                    const newFile = new File([blob], file.name.replace(/\.[^.]+$/, '') + '.jpg', { type: 'image/jpeg', lastModified: Date.now() });
                     resolve(newFile);
-                }, 'image/jpeg', 0.7);
-            };
-            img.onerror = (error) => reject(error);
+                }, 'image/jpeg', 0.72);
+            } catch (err) {
+                URL.revokeObjectURL(objectUrl);
+                reject(err);
+            }
         };
-        reader.onerror = (error) => reject(error);
+        img.onerror = (error) => {
+            URL.revokeObjectURL(objectUrl);
+            reject(error);
+        };
+        img.src = objectUrl;
     });
 };
 
@@ -93,10 +104,19 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
     const scanModeRef = useRef<'visit' | 'search'>('visit');
     scanModeRef.current = scanMode;
     const [isSearchingServer, setIsSearchingServer] = useState(false);
+    const [isSearchingRenewal, setIsSearchingRenewal] = useState(false);
     const [serverSearchStatus, setServerSearchStatus] = useState<string | null>(null);
     const [renewalSearchStatus, setRenewalSearchStatus] = useState<string | null>(null);
+    const [invalidReason, setInvalidReason] = useState<'foreign_owner' | 'unauthorized' | null>(null);
+    const [invalidOwnerName, setInvalidOwnerName] = useState<string | null>(null);
     const autoSearchedSupTermRef = useRef<string>('');
     const autoSearchedRenewalTermRef = useRef<string>('');
+    const searchReqIdRef = useRef<number>(0);
+    const renewalSearchReqIdRef = useRef<number>(0);
+    const isSubmittingRef = useRef<boolean>(false);
+    const scanAttemptIdRef = useRef<number>(0);
+    const avalVisitInitKeyRef = useRef<string>('');
+    const activeTabRef = useRef<'ACTIVE' | 'INACTIVE' | 'ARCHIVED' | 'ALL'>('ACTIVE');
     const [coincidenceClient, setCoincidenceClient] = useState<Client | null>(null); // NEW: Coincidence check state
     const [coincidenceAval, setCoincidenceAval] = useState<{ client: Client, count: number, isAlreadyClient: boolean, limit: number } | null>(null); // NEW: Coincidence check for aval
     const [ignoredNames, setIgnoredNames] = useState<string[]>([]); // NEW: Track ignored names to avoid re-triggering modal
@@ -121,13 +141,16 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
     const [tabLoadError, setTabLoadError] = useState<string | null>(null);
 
     const handleSelectActivityTab = useCallback(async (tab: 'ACTIVE' | 'INACTIVE' | 'ARCHIVED' | 'ALL') => {
+        activeTabRef.current = tab;
         setClientActivityFilter(tab);
         setTabLoadError(null);
         if (tab !== 'ACTIVE' && onLoadAllSupervisorClients && !allClientsLoaded) {
             try {
                 await onLoadAllSupervisorClients();
             } catch {
-                setTabLoadError('No se pudo consultar la base de datos. Reintenta.');
+                if (activeTabRef.current === tab) {
+                    setTabLoadError('No se pudo consultar la base de datos. Reintenta.');
+                }
             }
         }
     }, [onLoadAllSupervisorClients, allClientsLoaded]);
@@ -483,39 +506,35 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
     const [aval3Guarantees, setAval3Guarantees] = useState<string[]>([]);
     const [newAval3Guarantee, setNewAval3Guarantee] = useState('');
 
+    const mergeUniqueGuarantees = (existing: string[], input: string): string[] => {
+        const incoming = normalizeGuarantees([{ description: input }]).map(g => g.description);
+        if (incoming.length === 0) return existing;
+        const seen = new Set(existing.map(g => g.trim().toUpperCase()));
+        const next = [...existing];
+        for (const item of incoming) {
+            if (!seen.has(item)) {
+                seen.add(item);
+                next.push(item);
+            }
+        }
+        return next;
+    };
+
     const handleAddAval1Guarantee = () => {
         if (newAval1Guarantee.trim()) {
-            const items = newAval1Guarantee.split(/[,;\n]+/).map(s => s.trim().toUpperCase()).filter(s => s.length >= 2);
-            if (items.length > 1) {
-                const unique = items.filter(it => !aval1Guarantees.includes(it));
-                setAval1Guarantees([...aval1Guarantees, ...unique]);
-            } else {
-                setAval1Guarantees([...aval1Guarantees, newAval1Guarantee.trim().toUpperCase()]);
-            }
+            setAval1Guarantees(prev => mergeUniqueGuarantees(prev, newAval1Guarantee));
             setNewAval1Guarantee('');
         }
     };
     const handleAddAval2Guarantee = () => {
         if (newAval2Guarantee.trim()) {
-            const items = newAval2Guarantee.split(/[,;\n]+/).map(s => s.trim().toUpperCase()).filter(s => s.length >= 2);
-            if (items.length > 1) {
-                const unique = items.filter(it => !aval2Guarantees.includes(it));
-                setAval2Guarantees([...aval2Guarantees, ...unique]);
-            } else {
-                setAval2Guarantees([...aval2Guarantees, newAval2Guarantee.trim().toUpperCase()]);
-            }
+            setAval2Guarantees(prev => mergeUniqueGuarantees(prev, newAval2Guarantee));
             setNewAval2Guarantee('');
         }
     };
     const handleAddAval3Guarantee = () => {
         if (newAval3Guarantee.trim()) {
-            const items = newAval3Guarantee.split(/[,;\n]+/).map(s => s.trim().toUpperCase()).filter(s => s.length >= 2);
-            if (items.length > 1) {
-                const unique = items.filter(it => !aval3Guarantees.includes(it));
-                setAval3Guarantees([...aval3Guarantees, ...unique]);
-            } else {
-                setAval3Guarantees([...aval3Guarantees, newAval3Guarantee.trim().toUpperCase()]);
-            }
+            setAval3Guarantees(prev => mergeUniqueGuarantees(prev, newAval3Guarantee));
             setNewAval3Guarantee('');
         }
     };
@@ -954,55 +973,81 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
 
     const handleServerPortfolioSearch = useCallback(async () => {
         const term = portfolioSearch.trim();
-        if (!onSearchClientsByName || term.length < 3 || isSearchingServer) return;
+        if (!onSearchClientsByName || term.length < 3) return;
+        const reqId = ++searchReqIdRef.current;
         autoSearchedSupTermRef.current = term.toUpperCase();
         setIsSearchingServer(true);
         setServerSearchStatus(null);
         try {
             const found = await onSearchClientsByName(term, supervisor.financieraId);
+            if (searchReqIdRef.current !== reqId) return;
             if (found.length === 0) {
                 setServerSearchStatus('No se encontraron coincidencias en el servidor.');
+            } else if (clientActivityFilter === 'ARCHIVED') {
+                const archivedCount = found.filter(c => c.isArchived && c.supervisorId === supervisor.id).length;
+                setServerSearchStatus(
+                    archivedCount > 0
+                        ? `${archivedCount} archivado(s) encontrado(s).`
+                        : `${found.length} coincidencia(s) en el servidor (cambia a Activos o Todos para verlos).`
+                );
             } else {
                 setServerSearchStatus(`${found.length} coincidencia(s) cargada(s) desde el servidor.`);
             }
+        } catch {
+            if (searchReqIdRef.current !== reqId) return;
+            autoSearchedSupTermRef.current = '';
+            setServerSearchStatus('Error al consultar el servidor. Reintenta.');
         } finally {
-            setIsSearchingServer(false);
+            if (searchReqIdRef.current === reqId) setIsSearchingServer(false);
         }
-    }, [portfolioSearch, onSearchClientsByName, isSearchingServer, supervisor.financieraId]);
+    }, [portfolioSearch, onSearchClientsByName, supervisor.financieraId, supervisor.id, clientActivityFilter]);
 
     // Auto-search Firestore when local portfolio search finds 0 matches
     useEffect(() => {
         const term = portfolioSearch.trim();
         if (!term || term.length < 3) {
             autoSearchedSupTermRef.current = '';
+            searchReqIdRef.current++;
+            setServerSearchStatus(null);
             return;
         }
-        if (!onSearchClientsByName || isSearchingServer || portfolioSearchResults.length > 0) return;
+        if (!onSearchClientsByName || portfolioSearchResults.length > 0) return;
         const termKey = term.toUpperCase();
         if (autoSearchedSupTermRef.current === termKey) return;
 
         const timer = setTimeout(() => {
+            const reqId = ++searchReqIdRef.current;
             autoSearchedSupTermRef.current = termKey;
             setIsSearchingServer(true);
             setServerSearchStatus(null);
             onSearchClientsByName(term, supervisor.financieraId)
                 .then((found) => {
+                    if (searchReqIdRef.current !== reqId) return;
                     if (found.length === 0) {
                         setServerSearchStatus('No se encontraron coincidencias en el servidor.');
+                    } else if (activeTabRef.current === 'ARCHIVED') {
+                        const archivedCount = found.filter(c => c.isArchived && c.supervisorId === supervisor.id).length;
+                        setServerSearchStatus(
+                            archivedCount > 0
+                                ? `${archivedCount} archivado(s) encontrado(s).`
+                                : `${found.length} coincidencia(s) en el servidor (cambia a Activos o Todos para verlos).`
+                        );
                     } else {
                         setServerSearchStatus(`${found.length} coincidencia(s) cargada(s) desde el servidor.`);
                     }
                 })
                 .catch(() => {
+                    if (searchReqIdRef.current !== reqId) return;
+                    autoSearchedSupTermRef.current = '';
                     setServerSearchStatus('Error al consultar el servidor.');
                 })
                 .finally(() => {
-                    setIsSearchingServer(false);
+                    if (searchReqIdRef.current === reqId) setIsSearchingServer(false);
                 });
         }, 400);
 
         return () => clearTimeout(timer);
-    }, [portfolioSearch, portfolioSearchResults.length, onSearchClientsByName, isSearchingServer, supervisor.financieraId]);
+    }, [portfolioSearch, portfolioSearchResults.length, onSearchClientsByName, supervisor.financieraId, supervisor.id]);
 
     // Auto-search Firestore in renewal mode when local matches are 0
     const renewalLocalMatchesCount = useMemo(() => {
@@ -1022,37 +1067,43 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
     useEffect(() => {
         if (!isRenewalMode) {
             autoSearchedRenewalTermRef.current = '';
+            renewalSearchReqIdRef.current++;
             return;
         }
         const term = clientSearchQuery.trim();
         if (term.length <= 2) {
             autoSearchedRenewalTermRef.current = '';
+            renewalSearchReqIdRef.current++;
             return;
         }
-        if (!onSearchClientsByName || isSearchingServer || renewalLocalMatchesCount > 0) return;
+        if (!onSearchClientsByName || renewalLocalMatchesCount > 0) return;
         const termKey = term.toUpperCase();
         if (autoSearchedRenewalTermRef.current === termKey) return;
 
         const timer = setTimeout(() => {
+            const reqId = ++renewalSearchReqIdRef.current;
             autoSearchedRenewalTermRef.current = termKey;
-            setIsSearchingServer(true);
+            setIsSearchingRenewal(true);
             setRenewalSearchStatus(null);
             onSearchClientsByName(term, supervisor.financieraId)
                 .then((found) => {
+                    if (renewalSearchReqIdRef.current !== reqId) return;
                     if (found.length === 0) {
                         setRenewalSearchStatus('Sin coincidencias en el servidor.');
                     }
                 })
                 .catch(() => {
+                    if (renewalSearchReqIdRef.current !== reqId) return;
+                    autoSearchedRenewalTermRef.current = '';
                     setRenewalSearchStatus('Error al consultar el servidor.');
                 })
                 .finally(() => {
-                    setIsSearchingServer(false);
+                    if (renewalSearchReqIdRef.current === reqId) setIsSearchingRenewal(false);
                 });
         }, 400);
 
         return () => clearTimeout(timer);
-    }, [isRenewalMode, clientSearchQuery, renewalLocalMatchesCount, onSearchClientsByName, isSearchingServer, supervisor.financieraId]);
+    }, [isRenewalMode, clientSearchQuery, renewalLocalMatchesCount, onSearchClientsByName, supervisor.financieraId]);
 
     const { currentWeekClients, pastWeeksGrouped, otherClients } = useMemo(() => {
         const current: Client[] = [];
@@ -1105,47 +1156,79 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
         return { currentWeekClients: current, pastWeeksGrouped: past, otherClients: others };
     }, [filteredSupervisorClients, currentWeek, allWeeks, weeksIndex]);
 
-    const getCurrentLocation = (): Promise<{ lat: number, lng: number }> => {
+    const getCurrentLocation = (allowFallback = false): Promise<{ lat: number, lng: number, gpsPending?: boolean }> => {
         return new Promise((resolve, reject) => {
-            if (!navigator.geolocation) { reject(new Error("No GPS")); return; }
+            if (!navigator.geolocation) {
+                if (allowFallback) resolve({ lat: 0, lng: 0, gpsPending: true });
+                else reject(new Error("No GPS"));
+                return;
+            }
             navigator.geolocation.getCurrentPosition(
                 (pos) => resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude }),
-                (err) => reject(err),
-                { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
+                () => {
+                    navigator.geolocation.getCurrentPosition(
+                        (pos) => resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude }),
+                        (err2) => {
+                            if (allowFallback) resolve({ lat: 0, lng: 0, gpsPending: true });
+                            else reject(err2);
+                        },
+                        { enableHighAccuracy: false, timeout: 6000, maximumAge: 60000 }
+                    );
+                },
+                { enableHighAccuracy: true, timeout: 8000, maximumAge: 15000 }
             );
         });
     };
 
+    const scannerActiveRef = useRef(false);
+    const lastQrScanTsRef = useRef(0);
+
     const startScanning = useCallback(() => {
         if (!currentWeek && scanModeRef.current !== 'search') return;
+        scannerActiveRef.current = true;
         setCameraError('');
         setScanStatus('scanning');
         navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } })
             .then((stream) => {
-                if (videoRef.current) {
-                    videoRef.current.srcObject = stream;
-                    videoRef.current.setAttribute("playsinline", "true");
-                    videoRef.current.play();
-                    requestAnimationFrame(tick);
+                if (!scannerActiveRef.current || !videoRef.current) {
+                    stream.getTracks().forEach(t => t.stop());
+                    return;
                 }
-            }).catch(() => { setCameraError("Error cámara"); setScanStatus('error'); });
+                videoRef.current.srcObject = stream;
+                videoRef.current.setAttribute("playsinline", "true");
+                videoRef.current.play().catch(() => {});
+                animationFrameRef.current = requestAnimationFrame(tick);
+            }).catch(() => {
+                if (!scannerActiveRef.current) return;
+                setCameraError("Error cámara");
+                setScanStatus('error');
+            });
     }, [currentWeek, scanMode]);
 
     const tick = () => {
-        if (!videoRef.current || !canvasRef.current) return;
-        if (videoRef.current.readyState === videoRef.current.HAVE_ENOUGH_DATA) {
+        if (!scannerActiveRef.current || !videoRef.current || !canvasRef.current) return;
+        const now = performance.now();
+        // Throttle QR decoding to ~8 fps and downscale to <=640px wide for smooth low-end Android performance
+        if (now - lastQrScanTsRef.current >= 120 && videoRef.current.readyState === videoRef.current.HAVE_ENOUGH_DATA) {
+            lastQrScanTsRef.current = now;
             const canvas = canvasRef.current;
             const video = videoRef.current;
-            canvas.height = video.videoHeight; canvas.width = video.videoWidth;
-            const ctx = canvas.getContext('2d');
-            if (ctx) {
-                try {
-                    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-                    const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-                    const code = jsQR(imageData.data, imageData.width, imageData.height);
-                    if (code?.data) { handleScanSuccess(code.data); return; }
-                } catch (err) {
-                    console.error("Error al procesar cuadro de video QR:", err);
+            const vw = video.videoWidth;
+            const vh = video.videoHeight;
+            if (vw > 0 && vh > 0) {
+                const scale = vw > 640 ? 640 / vw : 1;
+                canvas.width = Math.round(vw * scale);
+                canvas.height = Math.round(vh * scale);
+                const ctx = canvas.getContext('2d', { willReadFrequently: true });
+                if (ctx) {
+                    try {
+                        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+                        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                        const code = jsQR(imageData.data, imageData.width, imageData.height);
+                        if (code?.data) { handleScanSuccess(code.data); return; }
+                    } catch (err) {
+                        console.error("Error al procesar cuadro de video QR:", err);
+                    }
                 }
             }
         }
@@ -1153,59 +1236,82 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
     };
 
     const stopScanning = useCallback(() => {
-        if (videoRef.current?.srcObject) (videoRef.current.srcObject as MediaStream).getTracks().forEach(t => t.stop());
-        if (animationFrameRef.current) cancelAnimationFrame(animationFrameRef.current);
+        scannerActiveRef.current = false;
+        if (videoRef.current?.srcObject) {
+            (videoRef.current.srcObject as MediaStream).getTracks().forEach(t => t.stop());
+            videoRef.current.srcObject = null;
+        }
+        if (animationFrameRef.current) {
+            cancelAnimationFrame(animationFrameRef.current);
+            animationFrameRef.current = null;
+        }
     }, []);
 
     useEffect(() => {
-        if (view === 'scan') startScanning(); else stopScanning();
+        // Only start camera when actually scanning/idle (never wipe found_new / processing / invalid forms on week updates!)
+        if (view === 'scan' && (scanStatus === 'idle' || scanStatus === 'scanning')) {
+            startScanning();
+        } else {
+            stopScanning();
+        }
         return () => stopScanning();
-    }, [view, startScanning, stopScanning]);
+    }, [view, scanStatus, startScanning, stopScanning]);
 
     useEffect(() => {
-        if (view === 'aval_visit' && targetAvalClient) {
-            setShowCompletedFacade(false);
-            setShowCompletedAvalPhoto(false);
-            setShowCompletedGuarantees(false);
-            setForceShowAvalInputs(false);
-
-            const curAval = (targetAvalClient.avales && targetAvalClient.avales[selectedAvalIndex])
-                ? targetAvalClient.avales[selectedAvalIndex]
-                : (selectedAvalIndex === 0 ? {
-                    name: targetAvalClient.avalName,
-                    address: targetAvalClient.avalAddress,
-                    cellphone: targetAvalClient.avalCellphone,
-                    facadeUrl: targetAvalClient.avalFacadeUrl,
-                    photoUrl: targetAvalClient.avalPhotoUrl,
-                    guarantees: targetAvalClient.avales?.[0]?.guarantees || []
-                } : null);
-
-            const rawGuarantees = curAval?.guarantees || (selectedAvalIndex === 0 ? (targetAvalClient.avales?.[0]?.guarantees || []) : []) || [];
-            const initialGuarantees: Guarantee[] = rawGuarantees.map((g: any) => typeof g === 'string' ? { description: g } : g);
-            setAvalGuarantees(initialGuarantees);
-
-            const resolved = resolveAvalPhotos(
-                curAval?.name || (selectedAvalIndex === 0 ? targetAvalClient.avalName : ''),
-                curAval?.facadeUrl || (selectedAvalIndex === 0 ? targetAvalClient.avalFacadeUrl : ''),
-                curAval?.photoUrl || (selectedAvalIndex === 0 ? targetAvalClient.avalPhotoUrl : '')
-            );
-
-            const initialFacade = curAval?.facadeUrl || resolved.facadeUrl || (selectedAvalIndex === 0 ? targetAvalClient.avalFacadeUrl : '') || null;
-            const initialPhoto = curAval?.photoUrl || resolved.photoUrl || (selectedAvalIndex === 0 ? targetAvalClient.avalPhotoUrl : '') || null;
-
-            setFacadePreview(initialFacade);
-            setAvalFacadePreview(initialFacade);
-            setAvalPhotoPreview(initialPhoto);
-            setFacadeFile(null);
-            setAvalPhotoFile(null);
+        if (view !== 'aval_visit' || !targetAvalClient) {
+            avalVisitInitKeyRef.current = '';
+            return;
         }
+        // Initialize ONLY once per opened aval visit so live Firestore snapshots NEVER wipe in-progress photos/guarantees
+        const initKey = `${view}:${targetAvalClient.id}:${selectedAvalIndex}`;
+        if (avalVisitInitKeyRef.current === initKey) return;
+        avalVisitInitKeyRef.current = initKey;
+
+        setShowCompletedFacade(false);
+        setShowCompletedAvalPhoto(false);
+        setShowCompletedGuarantees(false);
+        setForceShowAvalInputs(false);
+
+        const curAval = (targetAvalClient.avales && targetAvalClient.avales[selectedAvalIndex])
+            ? targetAvalClient.avales[selectedAvalIndex]
+            : (selectedAvalIndex === 0 ? {
+                name: targetAvalClient.avalName,
+                address: targetAvalClient.avalAddress,
+                cellphone: targetAvalClient.avalCellphone,
+                facadeUrl: targetAvalClient.avalFacadeUrl,
+                photoUrl: targetAvalClient.avalPhotoUrl,
+                guarantees: targetAvalClient.avales?.[0]?.guarantees || []
+            } : null);
+
+        const rawGuarantees = curAval?.guarantees || (selectedAvalIndex === 0 ? (targetAvalClient.avales?.[0]?.guarantees || []) : []) || [];
+        const initialGuarantees: Guarantee[] = rawGuarantees.map((g: any) => typeof g === 'string' ? { description: g } : g);
+        setAvalGuarantees(initialGuarantees);
+
+        const resolved = resolveAvalPhotos(
+            curAval?.name || (selectedAvalIndex === 0 ? targetAvalClient.avalName : ''),
+            curAval?.facadeUrl || (selectedAvalIndex === 0 ? targetAvalClient.avalFacadeUrl : ''),
+            curAval?.photoUrl || (selectedAvalIndex === 0 ? targetAvalClient.avalPhotoUrl : '')
+        );
+
+        const initialFacade = curAval?.facadeUrl || resolved.facadeUrl || (selectedAvalIndex === 0 ? targetAvalClient.avalFacadeUrl : '') || null;
+        const initialPhoto = curAval?.photoUrl || resolved.photoUrl || (selectedAvalIndex === 0 ? targetAvalClient.avalPhotoUrl : '') || null;
+
+        setFacadePreview(initialFacade);
+        setAvalFacadePreview(initialFacade);
+        setAvalPhotoPreview(initialPhoto);
+        setFacadeFile(null);
+        setAvalPhotoFile(null);
     }, [view, targetAvalClient, selectedAvalIndex, resolveAvalPhotos]);
 
     const handleScanSuccess = async (code: string) => {
+        const attemptId = ++scanAttemptIdRef.current;
+        let safetyTimeout: ReturnType<typeof setTimeout> | undefined;
         try {
             stopScanning();
             const normalizedCode = code.trim().toUpperCase();
             setScannedCode(normalizedCode);
+            setInvalidReason(null);
+            setInvalidOwnerName(null);
 
             // Search mode: find an existing client by QR without recording a visit
             if (scanModeRef.current === 'search') {
@@ -1214,6 +1320,7 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                 if (!found) {
                     found = await onFetchClient(normalizedCode);
                 }
+                if (scanAttemptIdRef.current !== attemptId) return;
                 setPortfolioSearch(normalizedCode);
                 setScanMode('visit');
                 scanModeRef.current = 'visit';
@@ -1233,38 +1340,35 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
 
             setScanStatus('processing');
 
-            // Timeout de seguridad: Si en 10 segundos no ha cambiado de estado, resetear
-            const safetyTimeout = setTimeout(() => {
+            safetyTimeout = setTimeout(() => {
+                if (scanAttemptIdRef.current !== attemptId) return;
+                scanAttemptIdRef.current++;
                 setScanStatus(prev => prev === 'processing' ? 'error' : prev);
-            }, 10000);
+            }, 12000);
 
-            // 1. Primero buscamos si el cliente ya existe en el ciclo/base de datos
-            // Quitamos el delay artificial de 800ms para que sea instantáneo
-            let existing = clients.find(c => c.id === normalizedCode);
+            let existing = clients.find(c => c.id.toUpperCase() === normalizedCode);
             if (!existing) {
-                existing = await onFetchClient(normalizedCode);
+                existing = await onFetchClient(normalizedCode) || undefined;
             }
+            if (scanAttemptIdRef.current !== attemptId) return;
 
-            clearTimeout(safetyTimeout);
+            if (safetyTimeout) clearTimeout(safetyTimeout);
 
             if (existing) {
-                // El cliente ya existe
                 if (existing.supervisorId !== supervisor.id) {
-                    // Buscamos el nombre del supervisor para un error más descriptivo
                     const ownerSup = allSupervisors.find(s => s.id === existing?.supervisorId);
+                    const firstName = ownerSup?.name ? ownerSup.name.split('-')[0].trim().split(' ')[0] : 'otro supervisor';
+                    setInvalidReason('foreign_owner');
+                    setInvalidOwnerName(firstName);
+                    setConfirmCardQrMatches(false);
                     setScanStatus('invalid');
-                    console.warn(`Código ${normalizedCode} pertenece a otro supervisor: ${ownerSup?.name || existing.supervisorId}`);
                     return;
                 }
-                // Pertenece al supervisor actual, registramos la visita
                 handleRecordVisit(existing);
             } else {
-                // Es un cliente nuevo. Verificamos si su código está dentro del lote pre-autorizado
-                // Optimizamos el chequeo: Si ya está en el Set local (que es lo más común), no consultamos Firebase
                 let isAuthorized = validQRs.has(normalizedCode);
 
                 if (!isAuthorized) {
-                    // Doble chequeo directo en Firebase SOLO si no está en el set local
                     try {
                         const q = query(collection(db, 'qr_batches'), where('codes', 'array-contains', normalizedCode), limit(1));
                         const snap = await getDocs(q);
@@ -1272,16 +1376,23 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                     } catch (err) {
                         console.error("Direct Firestore QR check failed:", err);
                     }
+                    if (scanAttemptIdRef.current !== attemptId) return;
                 }
 
                 if (!isAuthorized) {
+                    setInvalidReason('unauthorized');
+                    setInvalidOwnerName(null);
+                    setConfirmCardQrMatches(false);
                     setScanStatus('invalid');
-                    console.warn(`Código ${normalizedCode} no encontrado en lotes autorizados.`);
                     return;
                 }
                 setScanStatus('found_new');
             }
         } catch (error) {
+            if (safetyTimeout) clearTimeout(safetyTimeout);
+            if (scanAttemptIdRef.current !== attemptId) return;
+            scanModeRef.current = 'visit';
+            setScanMode('visit');
             console.error("Scan Error:", error);
             setScanStatus('error');
         }
@@ -1297,24 +1408,25 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
     };
 
     const handleRegister = async () => {
+        if (isSubmittingRef.current) return;
+        if (!currentWeek) {
+            alert("No hay una semana activa abierta para tu financiera. No es posible guardar el registro en este momento.");
+            return;
+        }
         if (!clientName || clientName.trim() === '') {
             alert("Por favor ingrese el nombre del cliente."); return;
         }
 
-        // Photos are now optional as per user request
-        // if (requireFacade && !facadeFile) { alert("Foto de fachada obligatoria"); return; }
-        // if (requireClientPhoto && !clientPhotoFile) { alert("Foto del cliente obligatoria"); return; }
-
-        // Final check for aval limits
+        // Final check for aval limits using normalized names (collapses double spaces)
         const getAvalLimitInfo = (name: string, targetClientName?: string) => {
             if (!name) return { ok: true, limit: 2, count: 0 };
-            const norm = removeAccents(name.trim().toUpperCase());
-            const normTargetClient = targetClientName ? removeAccents(targetClientName.trim().toUpperCase()) : '';
+            const norm = normalizePersonName(name);
+            const normTargetClient = targetClientName ? normalizePersonName(targetClientName) : '';
 
             // Check if this person is currently an ACTIVE client
             const isAlreadyClient = clients.some(cl => 
                 !cl.isArchived && 
-                removeAccents((cl.name || '').trim().toUpperCase()) === norm &&
+                normalizePersonName(cl.name) === norm &&
                 getClientLoanCycle(cl, allWeeks).isActive
             );
             const limit = isAlreadyClient ? maxClientAsAval : maxAvalRegistrations;
@@ -1322,26 +1434,22 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
             let count = 0;
             clients.forEach(cl => {
                 if (cl.isArchived) return;
-
-                // 13-week rule: Inactive clients (+13 weeks) do NOT occupy their aval's slot!
                 const cycle = getClientLoanCycle(cl, allWeeks);
                 if (!cycle.isActive) return;
 
-                // RENEWAL / RE-ASSIGNMENT LOGIC:
-                // Skip counting if this client record belongs to the target client being registered/renewed
-                const normClName = removeAccents((cl.name || '').trim().toUpperCase());
-                if (normTargetClient && normClName === normTargetClient) {
+                const normClName = normalizePersonName(cl.name);
+                if (isRenewalMode && normTargetClient && normClName === normTargetClient) {
                     return;
                 }
 
-                const isAval = removeAccents((cl.avalName || '').trim().toUpperCase()) === norm ||
-                    cl.avales?.some(a => removeAccents((a.name || '').trim().toUpperCase()) === norm);
+                const isAval = normalizePersonName(cl.avalName) === norm ||
+                    cl.avales?.some(a => normalizePersonName(a.name) === norm);
                 if (isAval) count++;
             });
             return { ok: count < limit, limit, count };
         };
 
-        const normalizedClientTyped = removeAccents((clientName || '').trim().replace(/\s+/g, ' ').toUpperCase());
+        const normalizedClientTyped = normalizePersonName(clientName);
 
         // Strict anti-duplicate check: If client exists and user didn't choose Renewal
         if (!isRenewalMode && normalizedClientTyped) {
@@ -1602,7 +1710,8 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                 avales: currentAvales,
                 latitude: loc.lat,
                 longitude: loc.lng,
-                comments: clientComments.trim().toUpperCase() // NEW: Include comments
+                ...(loc.gpsPending ? { gpsPending: true } : {}),
+                comments: clientComments.trim().toUpperCase()
             };
 
             const registeredClientObj: Client = {
@@ -1612,38 +1721,35 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                 financieraId: supervisor.financieraId || ''
             } as Client;
 
-            const completion = checkClientCompleteness(registeredClientObj, supervisorFinanciera);
+            const completion = checkClientCompleteness(registeredClientObj, supervisorFinanciera, settings);
             const isComplete = completion.isComplete;
 
-            await onRegisterClient(scannedCode, clientDataToRegister, isRenewalMode, false, renewalSourceClientId || undefined); // ALWAYS record a visit upon registration
+            await onRegisterClient(scannedCode, clientDataToRegister, isRenewalMode, false, renewalSourceClientId || undefined);
 
+            const gpsNote = loc.gpsPending ? "\n(Nota: No hubo señal GPS; quedó marcado como GPS pendiente.)" : "";
             if (!isComplete) {
-                alert(`Registro guardado como PENDIENTE. Faltan datos obligatorios según la financiera: ${completion.missing.join(', ')}`);
+                alert(`Registro guardado como PENDIENTE. Faltan datos obligatorios según la financiera: ${completion.missing.join(', ')}${gpsNote}`);
             } else {
-                alert("Registro completado exitosamente");
+                alert(`Registro completado exitosamente${gpsNote}`);
             }
 
-            setView('list'); resetForm();
-        } catch (e) { alert("Error de registro: " + (e instanceof Error ? e.message : String(e))); } finally { setIsUploading(false); }
+            exitToList();
+        } catch (e) {
+            alert("Error de registro: " + (e instanceof Error ? e.message : String(e)));
+        } finally {
+            isSubmittingRef.current = false;
+            setIsUploading(false);
+        }
     };
 
     const handleAvalVisit = async () => {
-        if (!targetAvalClient) return; // targetAvalClient is used when view === 'aval_visit'
+        if (!targetAvalClient || isSubmittingRef.current) return;
 
-        // Photos are now optional
-        /*
-        if (requireGuarantorPhoto && !avalPhotoFile) {
-            alert("Se requiere la foto del aval (persona).");
-            return;
-        }
-        */
+        const finalAvalGuarantees = normalizeGuarantees([
+            ...avalGuarantees,
+            ...(newAvalGuarantee.trim() ? [newAvalGuarantee.trim()] : [])
+        ]);
 
-        const finalAvalGuarantees = [...avalGuarantees];
-        if (newAvalGuarantee.trim() && !finalAvalGuarantees.some(g => g.description.toUpperCase() === newAvalGuarantee.trim().toUpperCase())) {
-            finalAvalGuarantees.push({ description: newAvalGuarantee.trim().toUpperCase() });
-        }
-
-        // Check for minimum guarantees if required
         const fin = supervisorFinanciera;
         const minG = fin?.minGuaranteesForAval || 0;
         if (fin?.requireGuaranteesForAval && finalAvalGuarantees.length < minG) {
@@ -1651,14 +1757,15 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
             return;
         }
 
+        isSubmittingRef.current = true;
         setIsUploading(true);
         try {
-            const loc = await getCurrentLocation();
+            const loc = await getCurrentLocation(true);
 
             let facadeUrl = '';
             if (facadeFile) {
                 const compressedFacade = await compressImage(facadeFile);
-                const facadeRef = ref(storage, `aval_facades/${targetAvalClient.id}_${Date.now()}.jpg`);
+                const facadeRef = ref(storage, `aval_facades/${targetAvalClient.id}_aval${selectedAvalIndex}_${Date.now()}.jpg`);
                 const snapshotFacade = await uploadBytes(facadeRef, compressedFacade);
                 facadeUrl = await getDownloadURL(snapshotFacade.ref);
             }
@@ -1666,31 +1773,60 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
             let guarantorPhotoUrl = '';
             if (avalPhotoFile) {
                 const compressedPhoto = await compressImage(avalPhotoFile);
-                const photoRef = ref(storage, `aval_photos/${targetAvalClient.id}_${Date.now()}.jpg`);
+                const photoRef = ref(storage, `aval_photos/${targetAvalClient.id}_aval${selectedAvalIndex}_${Date.now()}.jpg`);
                 const snapshotPhoto = await uploadBytes(photoRef, compressedPhoto);
                 guarantorPhotoUrl = await getDownloadURL(snapshotPhoto.ref);
             }
 
+            const existingAval = targetAvalClient.avales?.[selectedAvalIndex];
+            // Never fall back to Aval 1's root facadeUrl/photoUrl when evaluating Aval 2 or Aval 3!
+            const effectiveFacadeUrl = facadeUrl || avalFacadePreview || existingAval?.facadeUrl || (selectedAvalIndex === 0 ? targetAvalClient.avalFacadeUrl : '') || '';
+            const effectivePhotoUrl = guarantorPhotoUrl || avalPhotoPreview || existingAval?.photoUrl || (selectedAvalIndex === 0 ? targetAvalClient.avalPhotoUrl : '') || '';
+
             const isAvalComplete =
-                (!requireGuarantorFacade || !!facadeUrl || !!targetAvalClient.avales?.[selectedAvalIndex]?.facadeUrl || !!targetAvalClient.avalFacadeUrl);
+                (!requireGuarantorFacade || !!effectiveFacadeUrl) &&
+                (!requireGuarantorPhoto || !!effectivePhotoUrl);
 
-            await onUpdateAvalVisit(targetAvalClient.id, facadeUrl, loc.lat, loc.lng, selectedAvalIndex, finalAvalGuarantees, guarantorPhotoUrl, isAvalComplete);
+            await onUpdateAvalVisit(
+                targetAvalClient.id,
+                facadeUrl || (effectiveFacadeUrl && !existingAval?.facadeUrl ? effectiveFacadeUrl : ''),
+                loc.lat,
+                loc.lng,
+                selectedAvalIndex,
+                finalAvalGuarantees,
+                guarantorPhotoUrl || (effectivePhotoUrl && !existingAval?.photoUrl ? effectivePhotoUrl : ''),
+                isAvalComplete
+            );
 
+            const gpsNote = loc.gpsPending ? "\n(Nota: No hubo señal GPS; se guardó sin ubicación.)" : "";
             if (!isAvalComplete) {
-                alert("Visita de aval guardada parcialmente (PENDIENTE). Faltan fotos obligatorias.");
+                alert(`Visita de aval guardada parcialmente (PENDIENTE). Faltan fotos obligatorias.${gpsNote}`);
             } else {
-                alert("Visita de aval registrada correctamente");
+                alert(`Visita de aval registrada correctamente${gpsNote}`);
             }
 
-            setView('list'); resetForm();
+            exitToList();
         } catch (e) {
             console.error(e);
-            alert("Error al registrar visita de aval");
-        } finally { setIsUploading(false); }
+            alert("Error al registrar visita de aval: " + (e instanceof Error ? e.message : String(e)));
+        } finally {
+            isSubmittingRef.current = false;
+            setIsUploading(false);
+        }
     };
 
     const handleUpdateClientData = async () => {
-        if (!editingClient) return;
+        if (!editingClient || isSubmittingRef.current) return;
+        if (!clientName.trim()) {
+            alert("El nombre del cliente no puede estar vacío.");
+            return;
+        }
+        const parsedCredit = Number(creditAmount);
+        if (!Number.isFinite(parsedCredit) || parsedCredit <= 0) {
+            alert("El monto del crédito debe ser mayor a 0.");
+            return;
+        }
+        isSubmittingRef.current = true;
         setIsUploading(true);
         try {
             // Optional upload for new photos if they exist
@@ -1805,13 +1941,19 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                 return clean;
             };
 
+            const existingA1Facade = avalFacadeUrl || editingClient.avales?.[0]?.facadeUrl || editingClient.avalFacadeUrl || '';
+            const existingA1Photo = avalPhotoUrl || editingClient.avales?.[0]?.photoUrl || editingClient.avalPhotoUrl || '';
+            const existingA2Facade = aval2FacadeUrl || editingClient.avales?.[1]?.facadeUrl || '';
+            const existingA2Photo = aval2PhotoUrl || editingClient.avales?.[1]?.photoUrl || '';
+
             const currentAvales: Guarantor[] = [
                 cleanGuarantor({
                     name: avalName,
                     address: avalAddress,
                     cellphone: avalCellphone,
-                    facadeUrl: aval1IsClient ? (aval1SelectedClient?.facadeUrl || '') : (avalFacadeUrl || editingClient.avales?.[0]?.facadeUrl || editingClient.avalFacadeUrl || ''),
-                    photoUrl: aval1IsClient ? (aval1SelectedClient?.clientPhotoUrl || '') : (avalPhotoUrl || editingClient.avales?.[0]?.photoUrl || editingClient.avalPhotoUrl || ''),
+                    // Never wipe existing photos when aval1IsClient is toggled without a selected client
+                    facadeUrl: (aval1IsClient && aval1SelectedClient?.facadeUrl) ? aval1SelectedClient.facadeUrl : existingA1Facade,
+                    photoUrl: (aval1IsClient && aval1SelectedClient?.clientPhotoUrl) ? aval1SelectedClient.clientPhotoUrl : existingA1Photo,
                     latitude: editingClient.avales?.[0]?.latitude || editingClient.avalLatitude,
                     longitude: editingClient.avales?.[0]?.longitude || editingClient.avalLongitude,
                     visitTimestamp: editingClient.avales?.[0]?.visitTimestamp || editingClient.avalVisitTimestamp,
@@ -1819,31 +1961,43 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                 })
             ];
 
-            if (requiredAvales >= 2 || (editingClient.avales && editingClient.avales.length > 1 && aval2Name)) {
-                currentAvales.push(cleanGuarantor({
-                    name: aval2Name,
-                    address: aval2Address,
-                    cellphone: aval2Cellphone,
-                    facadeUrl: aval2IsClient ? (aval2SelectedClient?.facadeUrl || '') : (aval2FacadeUrl || editingClient.avales?.[1]?.facadeUrl || ''),
-                    photoUrl: aval2IsClient ? (aval2SelectedClient?.clientPhotoUrl || '') : (aval2PhotoUrl || editingClient.avales?.[1]?.photoUrl || ''),
-                    latitude: editingClient.avales?.[1]?.latitude,
-                    longitude: editingClient.avales?.[1]?.longitude,
-                    visitTimestamp: editingClient.avales?.[1]?.visitTimestamp,
-                    guarantees: finalAval2Guarantees.map(g => ({ description: g.toUpperCase() }))
-                }));
+            if (requiredAvales >= 2 || (editingClient.avales && editingClient.avales.length > 1)) {
+                const keepExisting2 = editingClient.avales?.[1];
+                if (requiredAvales >= 2 || aval2Name.trim() || keepExisting2?.name) {
+                    currentAvales.push(cleanGuarantor({
+                        name: aval2Name || keepExisting2?.name || '',
+                        address: aval2Address || keepExisting2?.address || '',
+                        cellphone: aval2Cellphone || keepExisting2?.cellphone || '',
+                        facadeUrl: (aval2IsClient && aval2SelectedClient?.facadeUrl) ? aval2SelectedClient.facadeUrl : existingA2Facade,
+                        photoUrl: (aval2IsClient && aval2SelectedClient?.clientPhotoUrl) ? aval2SelectedClient.clientPhotoUrl : existingA2Photo,
+                        latitude: keepExisting2?.latitude,
+                        longitude: keepExisting2?.longitude,
+                        visitTimestamp: keepExisting2?.visitTimestamp,
+                        guarantees: finalAval2Guarantees.map(g => ({ description: g.toUpperCase() }))
+                    }));
+                }
             }
-            if (requiredAvales >= 3 || (editingClient.avales && editingClient.avales.length > 2 && aval3Name)) {
-                currentAvales.push(cleanGuarantor({
-                    name: aval3Name,
-                    address: aval3Address,
-                    cellphone: aval3Cellphone,
-                    facadeUrl: aval3FacadeUrl || editingClient.avales?.[2]?.facadeUrl || '',
-                    photoUrl: aval3PhotoUrl || editingClient.avales?.[2]?.photoUrl || '',
-                    latitude: editingClient.avales?.[2]?.latitude,
-                    longitude: editingClient.avales?.[2]?.longitude,
-                    visitTimestamp: editingClient.avales?.[2]?.visitTimestamp,
-                    guarantees: finalAval3Guarantees.map(g => ({ description: g.toUpperCase() }))
-                }));
+            if (requiredAvales >= 3 || (editingClient.avales && editingClient.avales.length > 2)) {
+                const keepExisting3 = editingClient.avales?.[2];
+                if (requiredAvales >= 3 || aval3Name.trim() || keepExisting3?.name) {
+                    currentAvales.push(cleanGuarantor({
+                        name: aval3Name || keepExisting3?.name || '',
+                        address: aval3Address || keepExisting3?.address || '',
+                        cellphone: aval3Cellphone || keepExisting3?.cellphone || '',
+                        facadeUrl: aval3FacadeUrl || keepExisting3?.facadeUrl || '',
+                        photoUrl: aval3PhotoUrl || keepExisting3?.photoUrl || '',
+                        latitude: keepExisting3?.latitude,
+                        longitude: keepExisting3?.longitude,
+                        visitTimestamp: keepExisting3?.visitTimestamp,
+                        guarantees: finalAval3Guarantees.map(g => ({ description: g.toUpperCase() }))
+                    }));
+                }
+            }
+            // Preserve any extra avales beyond index 2 so they are never silently dropped
+            if (editingClient.avales && editingClient.avales.length > 3) {
+                for (let extraIdx = 3; extraIdx < editingClient.avales.length; extraIdx++) {
+                    currentAvales.push(cleanGuarantor(editingClient.avales[extraIdx]));
+                }
             }
 
             const updates: Partial<Client> = {
@@ -1878,7 +2032,7 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                 ...editingClient,
                 ...updates
             } as Client;
-            const completion = checkClientCompleteness(updatedClientForCheck, supervisorFinanciera);
+            const completion = checkClientCompleteness(updatedClientForCheck, supervisorFinanciera, settings);
             if (completion.isComplete) {
                 alert("¡Cliente actualizado con éxito! Su expediente ahora está 100% COMPLETO.");
             } else {
@@ -1891,6 +2045,7 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
             console.error("Error al actualizar cliente:", e);
             alert("Error al actualizar: " + (e instanceof Error ? e.message : String(e)));
         } finally {
+            isSubmittingRef.current = false;
             setIsUploading(false);
         }
     };
@@ -1916,18 +2071,37 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
         try {
             const payload: Partial<Client> = {
                 isArchived: false,
-                ...(currentWeek ? { weekId: currentWeek.id, registeredAt: Date.now() } : {})
+                ...(currentWeek ? { weekId: currentWeek.id, reactivatedAt: Date.now(), reactivatedWeekId: currentWeek.id } : {})
             };
             await onUpdateClient(client.id, payload);
             if (selectedClientHistory?.id === client.id) {
                 setSelectedClientHistory({ ...selectedClientHistory, ...payload });
             }
         } catch (e) {
-            alert("Error al desarchivar cliente.");
+            alert("Error al desarchivar cliente: " + (e instanceof Error ? e.message : String(e)));
         }
     };
 
     const openEditModal = (client: Client) => {
+        // Clear any leftover file selections, renewal state, or client-as-aval flags from prior flows
+        setIsRenewalMode(false);
+        setRenewalSourceClientId(null);
+        setClientSearchQuery('');
+        setAval1IsClient(false);
+        setAval2IsClient(false);
+        setAval1Search('');
+        setAval2Search('');
+        setAval1SelectedClient(null);
+        setAval2SelectedClient(null);
+        setFacadeFile(null);
+        setClientPhotoFile(null);
+        setAvalFacadeFile(null);
+        setAvalPhotoFile(null);
+        setAval2FacadeFile(null);
+        setAval2PhotoFile(null);
+        setAval3FacadeFile(null);
+        setAval3PhotoFile(null);
+
         setEditingClient(client);
         setClientName(client.name || '');
         setClientAddress(client.address || '');
@@ -1956,6 +2130,8 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                     setAval3Cellphone(client.avales[2].cellphone || '');
                     const rawA3G = client.avales[2].guarantees || [];
                     setAval3Guarantees(rawA3G.map((g: any) => typeof g === 'string' ? g : (g?.description || '')).filter(Boolean));
+                } else {
+                    setAval3Name(''); setAval3Address(''); setAval3Cellphone(''); setAval3Guarantees([]);
                 }
             } else {
                 setAval2Name(''); setAval2Address(''); setAval2Cellphone(''); setAval2Guarantees([]);
@@ -2014,6 +2190,20 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
         setAval1SelectedClient(null); setAval2SelectedClient(null);
         setNewAvalGuarantee('');
         setShowManualInput(false); setManualCodeInput('');
+        setSelectedAvalIndex(0);
+        setInvalidReason(null);
+        setInvalidOwnerName(null);
+        setConfirmCardQrMatches(false);
+        avalVisitInitKeyRef.current = '';
+    };
+
+    const exitToList = () => {
+        scanAttemptIdRef.current++;
+        stopScanning();
+        resetForm();
+        setScanMode('visit');
+        scanModeRef.current = 'visit';
+        setView('list');
     };
 
     // Helper para agregar garantía de aval
@@ -2056,61 +2246,84 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
     };
 
     const handleUpdateComments = async () => {
-        if (!showCommentsModal) return;
+        if (!showCommentsModal || isSubmittingRef.current) return;
+        isSubmittingRef.current = true;
         setIsUploading(true);
         try {
-            await onUpdateClient(showCommentsModal.id, {
-                comments: clientComments.toUpperCase()
-            });
+            const cleaned = clientComments.trim().toUpperCase();
+            await onUpdateClient(showCommentsModal.id, { comments: cleaned });
+            if (selectedClientHistory && selectedClientHistory.id === showCommentsModal.id) {
+                setSelectedClientHistory({ ...selectedClientHistory, comments: cleaned });
+            }
             setShowCommentsModal(null);
             setClientComments('');
-        } catch (e) { alert("Error al actualizar comentarios"); } finally { setIsUploading(false); }
+        } catch (e) {
+            alert("Error al actualizar comentarios: " + (e instanceof Error ? e.message : String(e)));
+        } finally {
+            isSubmittingRef.current = false;
+            setIsUploading(false);
+        }
     };
 
     const handleUpdatePhoto = async (clientId: string, type: 'facadeUrl' | 'clientPhotoUrl' | 'avalFacadeUrl' | 'avalPhotoUrl', file: File, avalIndex: number = 0) => {
+        if (isSubmittingRef.current) return;
+        isSubmittingRef.current = true;
         setIsUploading(true);
         try {
             const compressedFile = await compressImage(file);
-            const photoRef = ref(storage, `photos/${clientId}_${type}_${Date.now()}.jpg`);
+            const photoRef = ref(storage, `photos/${clientId}_${type}_idx${avalIndex}_${Date.now()}.jpg`);
             const snapshot = await uploadBytes(photoRef, compressedFile);
             const url = await getDownloadURL(snapshot.ref);
             
             const clientToUpdate = clients.find(c => c.id === clientId) || selectedClientHistory;
-            const updates: Partial<Client> = { [type]: url };
+            const isAvalPhoto = type === 'avalFacadeUrl' || type === 'avalPhotoUrl';
+            const updates: Partial<Client> = {};
 
-            if (type === 'avalFacadeUrl' || type === 'avalPhotoUrl') {
-                if (clientToUpdate?.avales && clientToUpdate.avales.length > 0) {
-                    const updatedAvales = [...clientToUpdate.avales];
-                    if (updatedAvales[avalIndex]) {
-                        updatedAvales[avalIndex] = {
-                            ...updatedAvales[avalIndex],
-                            facadeUrl: type === 'avalFacadeUrl' ? url : updatedAvales[avalIndex].facadeUrl,
-                            photoUrl: type === 'avalPhotoUrl' ? url : updatedAvales[avalIndex].photoUrl
-                        };
-                    }
-                    updates.avales = updatedAvales;
+            // Only update root legacy fields for client photos or Aval 1 (index 0) — NEVER overwrite Aval 1 when editing Aval 2/3!
+            if (!isAvalPhoto || avalIndex === 0) {
+                updates[type] = url;
+            }
+
+            if (isAvalPhoto) {
+                const updatedAvales: Guarantor[] = Array.isArray(clientToUpdate?.avales) ? [...clientToUpdate!.avales] : [];
+                while (updatedAvales.length <= avalIndex) {
+                    const isPrimary = updatedAvales.length === 0;
+                    updatedAvales.push({
+                        name: isPrimary ? (clientToUpdate?.avalName || '') : '',
+                        address: isPrimary ? (clientToUpdate?.avalAddress || '') : '',
+                        cellphone: isPrimary ? (clientToUpdate?.avalCellphone || '') : '',
+                        facadeUrl: isPrimary ? (clientToUpdate?.avalFacadeUrl || '') : '',
+                        photoUrl: isPrimary ? (clientToUpdate?.avalPhotoUrl || '') : '',
+                        guarantees: []
+                    });
                 }
+                updatedAvales[avalIndex] = {
+                    ...updatedAvales[avalIndex],
+                    facadeUrl: type === 'avalFacadeUrl' ? url : updatedAvales[avalIndex].facadeUrl,
+                    photoUrl: type === 'avalPhotoUrl' ? url : updatedAvales[avalIndex].photoUrl
+                };
+                updates.avales = updatedAvales;
             }
 
             await onUpdateClient(clientId, updates);
 
-            // Update local state if the modal is open
             if (selectedClientHistory && selectedClientHistory.id === clientId) {
-                setSelectedClientHistory({ 
-                    ...selectedClientHistory, 
-                    ...updates,
-                    [type]: url 
-                });
+                setSelectedClientHistory({ ...selectedClientHistory, ...updates });
             }
             alert("Foto actualizada correctamente");
         } catch (e) {
-            alert("Error al actualizar la foto");
+            alert("Error al actualizar la foto: " + (e instanceof Error ? e.message : String(e)));
         } finally {
+            isSubmittingRef.current = false;
             setIsUploading(false);
         }
     };
 
     const handleUnlinkAvalFromClientInModal = async (clientIdToUnlink: string, targetAvalName: string) => {
+        if (!supervisor.canEditClients) {
+            alert("No tienes permiso para editar clientes.");
+            return;
+        }
         const clientToUpdate = clients.find(c => c.id === clientIdToUnlink);
         if (!clientToUpdate) return;
 
@@ -2118,32 +2331,50 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
             return;
         }
 
-        const normAval = removeAccents(targetAvalName.trim().toUpperCase());
-        const updates: Partial<Client> = {};
+        const normAval = normalizePersonName(targetAvalName);
+        const updates: Record<string, any> = {};
         let modified = false;
 
-        if (clientToUpdate.avalName && removeAccents(clientToUpdate.avalName.trim().toUpperCase()) === normAval) {
-            updates.avalName = '';
-            updates.avalAddress = '';
-            updates.avalCellphone = '';
-            updates.avalFacadeUrl = '';
-            updates.avalPhotoUrl = '';
-            updates.avalLatitude = undefined;
-            updates.avalLongitude = undefined;
-            updates.avalVisitTimestamp = undefined;
-            modified = true;
-        }
-
-        if (clientToUpdate.avales && clientToUpdate.avales.length > 0) {
-            const updatedAvales = clientToUpdate.avales.filter(a => a.name && removeAccents(a.name.trim().toUpperCase()) !== normAval);
-            if (updatedAvales.length !== clientToUpdate.avales.length) {
-                updates.avales = updatedAvales;
+        let nextAvales: Guarantor[] = Array.isArray(clientToUpdate.avales) ? [...clientToUpdate.avales] : [];
+        if (nextAvales.length > 0) {
+            const filtered = nextAvales.filter(a => !a.name || normalizePersonName(a.name) !== normAval);
+            if (filtered.length !== nextAvales.length) {
+                nextAvales = filtered;
+                updates.avales = filtered;
                 modified = true;
             }
         }
 
+        if (clientToUpdate.avalName && normalizePersonName(clientToUpdate.avalName) === normAval) {
+            const promoted = nextAvales[0];
+            if (promoted && promoted.name) {
+                updates.avalName = promoted.name;
+                updates.avalAddress = promoted.address || '';
+                updates.avalCellphone = promoted.cellphone || '';
+                updates.avalFacadeUrl = promoted.facadeUrl || '';
+                updates.avalPhotoUrl = promoted.photoUrl || '';
+                updates.avalLatitude = promoted.latitude ?? deleteField();
+                updates.avalLongitude = promoted.longitude ?? deleteField();
+                updates.avalVisitTimestamp = promoted.visitTimestamp ?? deleteField();
+            } else {
+                updates.avalName = '';
+                updates.avalAddress = '';
+                updates.avalCellphone = '';
+                updates.avalFacadeUrl = '';
+                updates.avalPhotoUrl = '';
+                updates.avalLatitude = deleteField();
+                updates.avalLongitude = deleteField();
+                updates.avalVisitTimestamp = deleteField();
+            }
+            modified = true;
+        }
+
         if (modified) {
-            await onUpdateClient(clientIdToUnlink, updates);
+            try {
+                await onUpdateClient(clientIdToUnlink, updates);
+            } catch (e) {
+                alert("Error al desvincular aval: " + (e instanceof Error ? e.message : String(e)));
+            }
         }
     };
 
@@ -2360,11 +2591,21 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
         setClientComments(client.comments || '');
         setClientSearchQuery('');
 
-        // Inherit photos for renewal
+        // Clear any leftover file blobs before inheriting previews
+        setFacadeFile(null); setClientPhotoFile(null);
+        setAvalFacadeFile(null); setAvalPhotoFile(null);
+        setAval2FacadeFile(null); setAval2PhotoFile(null);
+        setAval3FacadeFile(null); setAval3PhotoFile(null);
+
+        // Inherit photos for renewal (including Aval 2 & Aval 3)
         setFacadePreview(client.facadeUrl || null);
         setClientPhotoPreview(client.clientPhotoUrl || null);
         setAvalFacadePreview(client.avalFacadeUrl || (client.avales?.[0]?.facadeUrl || null));
         setAvalPhotoPreview(client.avalPhotoUrl || (client.avales?.[0]?.photoUrl || null));
+        setAval2FacadePreview(client.avales?.[1]?.facadeUrl || null);
+        setAval2PhotoPreview(client.avales?.[1]?.photoUrl || null);
+        setAval3FacadePreview(client.avales?.[2]?.facadeUrl || null);
+        setAval3PhotoPreview(client.avales?.[2]?.photoUrl || null);
 
         setIsRenewalMode(true);
     };
@@ -2672,68 +2913,64 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
         <div className="h-full flex flex-col pb-20 overflow-auto no-scrollbar relative">
             <input
                 type="file"
+                accept="image/*"
                 capture="environment"
                 ref={fileInputRef}
                 className="hidden"
-                onChange={async (e) => {
+                onChange={(e) => {
                     const f = e.target.files?.[0];
+                    e.target.value = '';
                     if (f) {
-                        const c = await compressImage(f);
-                        setFacadeFile(c);
-                        const r = new FileReader();
-                        r.onload = () => setFacadePreview(r.result as string);
-                        r.readAsDataURL(c);
+                        setFacadeFile(f);
+                        setFacadePreview(URL.createObjectURL(f));
                     }
                 }}
             />
 
             <input
                 type="file"
+                accept="image/*"
                 capture="user"
                 ref={clientPhotoInputRef}
                 className="hidden"
-                onChange={async (e) => {
+                onChange={(e) => {
                     const f = e.target.files?.[0];
+                    e.target.value = '';
                     if (f) {
-                        const c = await compressImage(f);
-                        setClientPhotoFile(c);
-                        const r = new FileReader();
-                        r.onload = () => setClientPhotoPreview(r.result as string);
-                        r.readAsDataURL(c);
+                        setClientPhotoFile(f);
+                        setClientPhotoPreview(URL.createObjectURL(f));
                     }
                 }}
             />
 
             <input
                 type="file"
+                accept="image/*"
                 capture="user"
                 ref={guarantorPhotoInputRef}
                 className="hidden"
-                onChange={async (e) => {
+                onChange={(e) => {
                     const f = e.target.files?.[0];
+                    e.target.value = '';
                     if (f) {
-                        const c = await compressImage(f);
-                        setAvalPhotoFile(c);
-                        const r = new FileReader();
-                        r.onload = () => setAvalPhotoPreview(r.result as string);
-                        r.readAsDataURL(c);
+                        setAvalPhotoFile(f);
+                        setAvalPhotoPreview(URL.createObjectURL(f));
                     }
                 }}
             />
 
             <input
                 type="file"
+                accept="image/*"
                 capture="environment"
                 ref={guarantorFacadeInputRef}
                 className="hidden"
-                onChange={async (e) => {
+                onChange={(e) => {
                     const f = e.target.files?.[0];
+                    e.target.value = '';
                     if (f) {
-                        const c = await compressImage(f);
-                        setAvalFacadeFile(c);
-                        const r = new FileReader();
-                        r.onload = () => setAvalFacadePreview(r.result as string);
-                        r.readAsDataURL(c);
+                        setAvalFacadeFile(f);
+                        setAvalFacadePreview(URL.createObjectURL(f));
                     }
                 }}
             />
@@ -2741,33 +2978,31 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
             {/* AVAL 2 INPUTS */}
             <input
                 type="file"
+                accept="image/*"
                 capture="user"
                 ref={guarantor2PhotoInputRef}
                 className="hidden"
-                onChange={async (e) => {
+                onChange={(e) => {
                     const f = e.target.files?.[0];
+                    e.target.value = '';
                     if (f) {
-                        const c = await compressImage(f);
-                        setAval2PhotoFile(c);
-                        const r = new FileReader();
-                        r.onload = () => setAval2PhotoPreview(r.result as string);
-                        r.readAsDataURL(c);
+                        setAval2PhotoFile(f);
+                        setAval2PhotoPreview(URL.createObjectURL(f));
                     }
                 }}
             />
             <input
                 type="file"
+                accept="image/*"
                 capture="environment"
                 ref={guarantor2FacadeInputRef}
                 className="hidden"
-                onChange={async (e) => {
+                onChange={(e) => {
                     const f = e.target.files?.[0];
+                    e.target.value = '';
                     if (f) {
-                        const c = await compressImage(f);
-                        setAval2FacadeFile(c);
-                        const r = new FileReader();
-                        r.onload = () => setAval2FacadePreview(r.result as string);
-                        r.readAsDataURL(c);
+                        setAval2FacadeFile(f);
+                        setAval2FacadePreview(URL.createObjectURL(f));
                     }
                 }}
             />
@@ -2775,33 +3010,31 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
             {/* AVAL 3 INPUTS */}
             <input
                 type="file"
+                accept="image/*"
                 capture="user"
                 ref={guarantor3PhotoInputRef}
                 className="hidden"
-                onChange={async (e) => {
+                onChange={(e) => {
                     const f = e.target.files?.[0];
+                    e.target.value = '';
                     if (f) {
-                        const c = await compressImage(f);
-                        setAval3PhotoFile(c);
-                        const r = new FileReader();
-                        r.onload = () => setAval3PhotoPreview(r.result as string);
-                        r.readAsDataURL(c);
+                        setAval3PhotoFile(f);
+                        setAval3PhotoPreview(URL.createObjectURL(f));
                     }
                 }}
             />
             <input
                 type="file"
+                accept="image/*"
                 capture="environment"
                 ref={guarantor3FacadeInputRef}
                 className="hidden"
-                onChange={async (e) => {
+                onChange={(e) => {
                     const f = e.target.files?.[0];
+                    e.target.value = '';
                     if (f) {
-                        const c = await compressImage(f);
-                        setAval3FacadeFile(c);
-                        const r = new FileReader();
-                        r.onload = () => setAval3FacadePreview(r.result as string);
-                        r.readAsDataURL(c);
+                        setAval3FacadeFile(f);
+                        setAval3FacadePreview(URL.createObjectURL(f));
                     }
                 }}
             />
@@ -3151,7 +3384,7 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
             {view === 'aval_visit' && (
                 <div className="bg-white p-6 rounded-3xl shadow-xl border border-slate-100 max-w-lg mx-auto w-full animate-in zoom-in duration-200">
                     <div className="flex justify-between items-center mb-6">
-                        <button onClick={() => setView('list')} className="p-2 bg-slate-100 rounded-full"><X className="w-5 h-5" /></button>
+                        <button onClick={exitToList} className="p-2 bg-slate-100 rounded-full"><X className="w-5 h-5" /></button>
                         <h3 className="text-lg font-black text-blue-900 uppercase">Visita de Aval</h3>
                         <div className="w-8"></div>
                     </div>
@@ -3174,9 +3407,11 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                         const currentFacadeImg = facadePreview || avalFacadePreview || curAval.facadeUrl || (selectedAvalIndex === 0 ? targetAvalClient?.avalFacadeUrl : null);
                         const currentPhotoImg = avalPhotoPreview || curAval.photoUrl || (selectedAvalIndex === 0 ? targetAvalClient?.avalPhotoUrl : null);
 
-                        const minGAvalReq = Math.max(1, supervisorFinanciera?.minGuaranteesForAval ?? 1);
+                        const minGAvalReq = supervisorFinanciera?.requireGuaranteesForAval
+                            ? Math.max(1, supervisorFinanciera?.minGuaranteesForAval ?? 1)
+                            : (supervisorFinanciera?.minGuaranteesForAval ?? 0);
                         const hasFacadePhoto = !requireGuarantorFacade || !!(facadeFile || currentFacadeImg);
-                        const hasGuaranteesList = avalGuarantees.length >= minGAvalReq;
+                        const hasGuaranteesList = countEffectiveGuarantees(avalGuarantees) >= minGAvalReq;
                         const hasGuarantorPersonPhoto = !requireGuarantorPhoto || !!(avalPhotoFile || currentPhotoImg);
 
                         const isAllComplete = hasFacadePhoto && hasGuaranteesList && hasGuarantorPersonPhoto;
@@ -3199,7 +3434,7 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                                     <div className="pt-4 max-w-sm mx-auto">
                                         <button
                                             type="button"
-                                            onClick={() => setView('list')}
+                                            onClick={exitToList}
                                             className="w-full py-4 bg-slate-900 hover:bg-slate-800 text-white rounded-2xl font-black uppercase text-xs sm:text-sm tracking-wider shadow-lg active:scale-95 transition-all"
                                         >
                                             Volver a la lista
@@ -3524,7 +3759,7 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
             {view === 'scan' && scanStatus === 'found_new' && (
                 <div className="p-6 bg-white rounded-3xl shadow-xl border border-slate-100 space-y-8 animate-in slide-in-from-right-4">
                     <div className="flex justify-between items-center border-b pb-6">
-                        <button onClick={() => setView('list')} className="p-2 bg-slate-100 rounded-full"><X className="w-5 h-5" /></button>
+                        <button onClick={exitToList} className="p-2 bg-slate-100 rounded-full"><X className="w-5 h-5" /></button>
                         <div className="text-center">
                             <h3 className="text-xl font-black text-indigo-900 uppercase">Nuevo Cliente</h3>
                             <div className="bg-indigo-50 inline-flex items-center gap-2 px-4 py-1.5 rounded-full mt-3">
@@ -4366,7 +4601,7 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                             </div>
                         )}
 
-                        <button onClick={() => { setScanMode('visit'); scanModeRef.current = 'visit'; setView('list'); }} className="mt-8 bg-white/20 text-white px-6 py-2 rounded-xl text-xs font-black uppercase backdrop-blur-md">Cancelar</button>
+                        <button onClick={exitToList} className="mt-8 bg-white/20 text-white px-6 py-2 rounded-xl text-xs font-black uppercase backdrop-blur-md">Cancelar</button>
                         {cameraError && <p className="text-red-400 mt-6 text-[10px] font-black uppercase bg-black/60 px-4 py-2 rounded-lg">{cameraError}</p>}
                     </div>
                 </div>
@@ -4377,7 +4612,7 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                     <Loader2 className="w-12 h-12 animate-spin text-indigo-500 mb-6" />
                     <p className="font-black uppercase text-xs tracking-widest mb-8">Analizando Código...</p>
                     <button
-                        onClick={() => setScanStatus('idle')}
+                        onClick={() => { scanAttemptIdRef.current++; setScanStatus('idle'); }}
                         className="bg-white/10 text-white/60 px-6 py-2 rounded-xl text-[10px] font-black uppercase backdrop-blur-md border border-white/10"
                     >
                         Cancelar
@@ -4385,7 +4620,7 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                 </div>
             )}
             {scanStatus === 'recording_visit' && <div className="flex-1 flex flex-col items-center justify-center bg-indigo-50 text-indigo-900 rounded-3xl p-8 text-center animate-pulse"><Loader2 className="w-20 h-20 animate-spin text-indigo-600 mb-8" /><h3 className="text-2xl font-black uppercase tracking-tight">Obteniendo GPS...</h3></div>}
-            {scanStatus === 'visit_success' && <div className="flex-1 flex flex-col items-center justify-center bg-white rounded-3xl p-8 text-center shadow-inner"><div className="bg-green-100 p-6 rounded-full mb-6"><CheckCircle className="w-24 h-24 text-green-500" /></div><h2 className="text-3xl font-black text-slate-800 uppercase tracking-tight text-slate-900">Visita Registrada</h2><button onClick={() => setView('list')} className="mt-10 bg-slate-900 text-white px-10 py-4 rounded-2xl font-black uppercase text-xs tracking-widest shadow-xl active:scale-95 transition-transform">Entendido</button></div>}
+            {scanStatus === 'visit_success' && <div className="flex-1 flex flex-col items-center justify-center bg-white rounded-3xl p-8 text-center shadow-inner"><div className="bg-green-100 p-6 rounded-full mb-6"><CheckCircle className="w-24 h-24 text-green-500" /></div><h2 className="text-3xl font-black text-slate-800 uppercase tracking-tight text-slate-900">Visita Registrada</h2><button onClick={exitToList} className="mt-10 bg-slate-900 text-white px-10 py-4 rounded-2xl font-black uppercase text-xs tracking-widest shadow-xl active:scale-95 transition-transform">Entendido</button></div>}
 
             {/* MODAL CÓDIGO NO AUTORIZADO / NO REGISTRADO */}
             <AnimatePresence>
@@ -4430,64 +4665,66 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
 
                                 <div className="bg-slate-50 p-4 rounded-2xl border border-slate-100 text-center">
                                     <p className="text-xs font-bold text-slate-700 leading-snug">
-                                        {(() => {
-                                            const existing = clients.find(c => c.id === scannedCode);
-                                            if (existing && existing.supervisorId !== supervisor.id) {
-                                                const owner = allSupervisors.find(s => s.id === existing.supervisorId);
-                                                const firstName = owner?.name ? owner.name.split('-')[0].trim().split(' ')[0] : 'otro supervisor';
-                                                return <>Este código ya pertenece a la ruta de <span className="text-indigo-600 font-black">{firstName}</span>.</>;
-                                            }
-                                            return "Este código QR no está registrado.";
-                                        })()}
+                                        {invalidReason === 'foreign_owner' ? (
+                                            <>Este código ya pertenece a la ruta de <span className="text-indigo-600 font-black">{invalidOwnerName || 'otro supervisor'}</span>. Por seguridad, no puedes registrar encima.</>
+                                        ) : (
+                                            "Este código QR no está registrado en los lotes autorizados."
+                                        )}
                                     </p>
                                 </div>
 
-                                {/* Casilla de confirmación táctil optimizada para celular */}
-                                <button
-                                    type="button"
-                                    onClick={() => setConfirmCardQrMatches(!confirmCardQrMatches)}
-                                    className={`w-full p-4 rounded-2xl border-2 transition-all flex items-center gap-3.5 text-left active:scale-[0.98] select-none ${
-                                        confirmCardQrMatches 
-                                            ? 'bg-amber-500 border-amber-600 text-white shadow-md shadow-amber-200' 
-                                            : 'bg-slate-50 border-slate-200/80 text-slate-700 hover:bg-slate-100/80'
-                                    }`}
-                                >
-                                    <div className={`w-6 h-6 rounded-lg flex items-center justify-center flex-shrink-0 transition-colors ${
-                                        confirmCardQrMatches ? 'bg-white text-amber-600' : 'border-2 border-slate-300 bg-white'
-                                    }`}>
-                                        {confirmCardQrMatches && <Check className="w-4 h-4 stroke-[3]" />}
-                                    </div>
-                                    <span className={`text-xs font-black leading-snug uppercase tracking-tight ${
-                                        confirmCardQrMatches ? 'text-white' : 'text-slate-800'
-                                    }`}>
-                                        ¿El código ingresado está exactamente así en la Tarjeta de Pago?
-                                    </span>
-                                </button>
+                                {invalidReason !== 'foreign_owner' && (
+                                    <button
+                                        type="button"
+                                        onClick={() => setConfirmCardQrMatches(!confirmCardQrMatches)}
+                                        className={`w-full p-4 rounded-2xl border-2 transition-all flex items-center gap-3.5 text-left active:scale-[0.98] select-none ${
+                                            confirmCardQrMatches 
+                                                ? 'bg-amber-500 border-amber-600 text-white shadow-md shadow-amber-200' 
+                                                : 'bg-slate-50 border-slate-200/80 text-slate-700 hover:bg-slate-100/80'
+                                        }`}
+                                    >
+                                        <div className={`w-6 h-6 rounded-lg flex items-center justify-center flex-shrink-0 transition-colors ${
+                                            confirmCardQrMatches ? 'bg-white text-amber-600' : 'border-2 border-slate-300 bg-white'
+                                        }`}>
+                                            {confirmCardQrMatches && <Check className="w-4 h-4 stroke-[3]" />}
+                                        </div>
+                                        <span className={`text-xs font-black leading-snug uppercase tracking-tight ${
+                                            confirmCardQrMatches ? 'text-white' : 'text-slate-800'
+                                        }`}>
+                                            ¿El código ingresado está exactamente así en la Tarjeta de Pago?
+                                        </span>
+                                    </button>
+                                )}
 
                                 <div className="flex gap-3 pt-1">
                                     <button
                                         onClick={() => {
                                             setConfirmCardQrMatches(false);
+                                            setInvalidReason(null);
+                                            setInvalidOwnerName(null);
                                             setScanStatus('idle');
                                         }}
                                         className="flex-1 py-3.5 bg-slate-100 text-slate-600 rounded-2xl font-black uppercase text-xs tracking-wider hover:bg-slate-200 transition-all active:scale-95"
                                     >
                                         Cerrar
                                     </button>
-                                    <button
-                                        disabled={!confirmCardQrMatches}
-                                        onClick={() => {
-                                            setConfirmCardQrMatches(false);
-                                            setScanStatus('found_new');
-                                        }}
-                                        className={`flex-1 py-3.5 rounded-2xl font-black uppercase text-xs tracking-wider shadow-lg flex items-center justify-center gap-1.5 transition-all ${
-                                            confirmCardQrMatches 
-                                                ? 'bg-amber-600 text-white hover:bg-amber-700 active:scale-95 shadow-amber-100' 
-                                                : 'bg-slate-200 text-slate-400 cursor-not-allowed shadow-none'
-                                        }`}
-                                    >
-                                        Registrar QR
-                                    </button>
+                                    {invalidReason !== 'foreign_owner' && (
+                                        <button
+                                            disabled={!confirmCardQrMatches}
+                                            onClick={() => {
+                                                setConfirmCardQrMatches(false);
+                                                setInvalidReason(null);
+                                                setScanStatus('found_new');
+                                            }}
+                                            className={`flex-1 py-3.5 rounded-2xl font-black uppercase text-xs tracking-wider shadow-lg flex items-center justify-center gap-1.5 transition-all ${
+                                                confirmCardQrMatches 
+                                                    ? 'bg-amber-600 text-white hover:bg-amber-700 active:scale-95 shadow-amber-100' 
+                                                    : 'bg-slate-200 text-slate-400 cursor-not-allowed shadow-none'
+                                            }`}
+                                        >
+                                            Registrar QR
+                                        </button>
+                                    )}
                                 </div>
                             </div>
                         </motion.div>
@@ -5348,20 +5585,22 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                                                                         </div>
                                                                     </div>
 
-                                                                    {/* Botón Acción Renovación */}
-                                                                    <div className="flex items-center justify-end gap-2 pt-1 border-t border-slate-100/80">
-                                                                        <button
-                                                                            type="button"
-                                                                            onClick={() => {
-                                                                                setShowClientSuggestions(false);
-                                                                                handleSelectRenewalClient(c);
-                                                                            }}
-                                                                            className="w-full py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-black text-[10px] uppercase transition-colors shadow-xs flex items-center justify-center gap-1.5 active:scale-98"
-                                                                        >
-                                                                            <RefreshCw className="w-3.5 h-3.5" />
-                                                                            Hacer Renovación con este Cliente
-                                                                        </button>
-                                                                    </div>
+                                                                    {/* Renewal button disabled inside Edit modal to prevent hijacking the edited record */}
+                                                                    {!editingClient && (
+                                                                        <div className="flex items-center justify-end gap-2 pt-1 border-t border-slate-100/80">
+                                                                            <button
+                                                                                type="button"
+                                                                                onClick={() => {
+                                                                                    setShowClientSuggestions(false);
+                                                                                    handleSelectRenewalClient(c);
+                                                                                }}
+                                                                                className="w-full py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-black text-[10px] uppercase transition-colors shadow-xs flex items-center justify-center gap-1.5 active:scale-98"
+                                                                            >
+                                                                                <RefreshCw className="w-3.5 h-3.5" />
+                                                                                Hacer Renovación con este Cliente
+                                                                            </button>
+                                                                        </div>
+                                                                    )}
                                                                 </div>
                                                             );
                                                         })}
@@ -6022,7 +6261,7 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                                         ) : (
                                             selectedClientHistory.guarantees.map((g, gi) => (
                                                 <span key={gi} className="px-1.5 py-0.5 bg-emerald-50 border border-emerald-200/70 text-[8.5px] font-bold text-emerald-800 rounded uppercase leading-none">
-                                                    {g.description}
+                                                    {typeof g === 'string' ? g : (g?.description || '')}
                                                 </span>
                                             ))
                                         )}
@@ -6110,12 +6349,14 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                                                 {selectedClientHistory.comments ? `"${selectedClientHistory.comments}"` : 'Sin comentarios'}
                                             </p>
                                         </div>
-                                        <button
-                                            onClick={() => { setClientComments(selectedClientHistory.comments || ''); setShowCommentsModal(selectedClientHistory); }}
-                                            className="flex-shrink-0 text-[8px] font-black text-indigo-600 uppercase hover:underline"
-                                        >
-                                            Editar
-                                        </button>
+                                        {supervisor.canEditClients && (
+                                            <button
+                                                onClick={() => { setClientComments(selectedClientHistory.comments || ''); setShowCommentsModal(selectedClientHistory); }}
+                                                className="flex-shrink-0 text-[8px] font-black text-indigo-600 uppercase hover:underline"
+                                            >
+                                                Editar
+                                            </button>
+                                        )}
                                     </div>
                                 </div>
 

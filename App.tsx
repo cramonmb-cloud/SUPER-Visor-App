@@ -29,7 +29,11 @@ import {
   getDocs,
   where,
   writeBatch,
-  limit
+  limit,
+  runTransaction,
+  deleteField,
+  arrayUnion,
+  FieldValue
 } from 'firebase/firestore';
 
 const CURRENT_APP_VERSION = "8.0-SYNC-FIX";
@@ -123,10 +127,16 @@ const setLinkTag = (rel: string, href: string) => {
     link.href = href;
 };
 
+const isPlainObject = (val: any): boolean => {
+  if (val === null || typeof val !== 'object') return false;
+  const proto = Object.getPrototypeOf(val);
+  return proto === Object.prototype || proto === null;
+};
+
 const cleanUndefined = (obj: any): any => {
   if (Array.isArray(obj)) {
     return obj.map(cleanUndefined);
-  } else if (obj !== null && typeof obj === 'object') {
+  } else if (isPlainObject(obj)) {
     const clean: any = {};
     Object.keys(obj).forEach(key => {
       const val = obj[key];
@@ -136,7 +146,21 @@ const cleanUndefined = (obj: any): any => {
     });
     return clean;
   }
+  // Preserve Firestore FieldValue sentinels (deleteField, arrayUnion, etc.) and Date objects
   return obj;
+};
+
+const applyPatchToLocalClient = (base: Client, patch: Record<string, any>): Client => {
+  const next: Record<string, any> = { ...base };
+  Object.keys(patch).forEach(key => {
+    const val = patch[key];
+    if (val instanceof FieldValue || (val && typeof val === 'object' && '_methodName' in val)) {
+      delete next[key];
+    } else if (val !== undefined) {
+      next[key] = val;
+    }
+  });
+  return next as Client;
 };
 
 // Helper to execute batch updates in chunks of 400 to respect Firestore 500 writes limit
@@ -184,15 +208,16 @@ const App: React.FC = () => {
   const forceUpdateTimestamp = appState.settings?.forceUpdateTimestamp;
   const isForceUpdateRequired = React.useMemo(() => {
     if (!forceUpdateTimestamp) return false;
-    const lastAck = Number(localStorage.getItem('last_force_update_ack') || 0);
-    return lastAck < forceUpdateTimestamp;
+    try {
+      const lastAck = Number(localStorage.getItem('last_force_update_ack') || 0);
+      return lastAck < forceUpdateTimestamp;
+    } catch {
+      return false;
+    }
   }, [forceUpdateTimestamp]);
 
   const handleAcknowledgeForceUpdate = async () => {
     setIsUpdatingApp(true);
-    if (forceUpdateTimestamp) {
-      localStorage.setItem('last_force_update_ack', String(forceUpdateTimestamp));
-    }
     try {
       if ('caches' in window) {
         const cacheKeys = await caches.keys();
@@ -202,6 +227,13 @@ const App: React.FC = () => {
         const registrations = await navigator.serviceWorker.getRegistrations();
         for (const registration of registrations) {
           await registration.update();
+        }
+      }
+      if (forceUpdateTimestamp) {
+        try {
+          localStorage.setItem('last_force_update_ack', String(forceUpdateTimestamp));
+        } catch {
+          // Ignore storage restrictions in private mode
         }
       }
     } catch (err) {
@@ -329,13 +361,20 @@ const App: React.FC = () => {
   }, [appState.weeks, currentUserRole, currentUserFinId]);
   const supervisorInitialWeekIdsKey = supervisorInitialWeekIds.join('|');
 
-  // Reset lazy-load flags when user changes (logout or switch supervisor)
+  // Reset lazy-load flags and fetched cache when user, role, financiera, or active week window changes
   useEffect(() => {
     setSupMoreActiveLoaded(false);
     setSupMoreActiveLoading(false);
     setSupAllClientsLoaded(false);
     setSupAllClientsLoading(false);
+    setFetchedClients({});
   }, [currentUserRole, currentUserId, currentUserFinId]);
+
+  useEffect(() => {
+    if (currentUserRole === UserRole.SUPERVISOR) {
+      setSupMoreActiveLoaded(false);
+    }
+  }, [currentUserRole, supervisorInitialWeekIdsKey]);
 
   // 2. Dynamic, Role-based Resource Listeners (Keyed by primitives so login metadata updates never re-subscribe!)
   useEffect(() => {
@@ -397,16 +436,18 @@ const App: React.FC = () => {
       setFinStreamClients([]);
 
       if (currentUserFinId) {
-        // Stream QR batches corresponding to their company
+        // Stream QR batches corresponding to their company (single-field auto-index; sort client-side and avoid arbitrary limit dropping new batches)
         const qrQuery = query(
           collection(db, 'qr_batches'),
-          where('financieraId', '==', currentUserFinId),
-          limit(500)
+          where('financieraId', '==', currentUserFinId)
         );
         unsubs.push(onSnapshot(qrQuery, (snap) => {
+          const batches = snap.docs
+            .map(d => ({ ...(d.data() as QRCodeBatch), id: d.id } as QRCodeBatch))
+            .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
           setAppState(p => ({
             ...p,
-            qrBatches: snap.docs.map(d => ({ id: d.id, ...d.data() } as QRCodeBatch))
+            qrBatches: batches
           }));
         }, (err) => console.error("Error listening to supervisor qr_batches:", err)));
       }
@@ -515,15 +556,21 @@ const App: React.FC = () => {
         where('supervisorId', '==', currentUserId)
       ));
       const allDocs = snap.docs.map(d => ({ id: d.id, ...d.data() } as Client));
-      if (allDocs.length > 0) {
-        setFetchedClients(prev => {
-          const next = { ...prev };
-          for (const c of allDocs) {
-            next[c.id] = c;
-          }
-          return next;
-        });
-      }
+      setFetchedClients(prev => {
+        const next: Record<string, Client> = {};
+        if (force) {
+          // Drop stale entries belonging to this supervisor that were deleted or reassigned
+          (Object.values(prev) as Client[]).forEach(c => {
+            if (c.supervisorId !== currentUserId) next[c.id] = c;
+          });
+        } else {
+          Object.assign(next, prev);
+        }
+        for (const c of allDocs) {
+          next[c.id] = c;
+        }
+        return next;
+      });
       setSupMoreActiveLoaded(true);
       setSupAllClientsLoaded(true);
     } catch (err) {
@@ -649,7 +696,7 @@ const App: React.FC = () => {
       return () => clearTimeout(timeout);
   }, [coreReady.settings, coreReady.weeks, coreReady.supervisors]);
 
-  // Sync currentUser data with appState (for permission updates) without churning unnecessarily
+  // Sync currentUser data with appState (for permission updates) for both SUPERVISOR and VIEWER
   useEffect(() => {
       if (currentUser?.role === UserRole.SUPERVISOR && currentUser.data) {
           const updatedSup = appState.supervisors.find(s => s.id === (currentUser.data as Supervisor).id);
@@ -667,9 +714,29 @@ const App: React.FC = () => {
               if (permissionsChanged) {
                   setCurrentUser(prev => prev ? { ...prev, data: updatedSup, name: updatedSup.name } : null);
               }
+          } else if (coreReady.supervisors) {
+              // Supervisor was deleted
+              clearSupervisorSession();
+              setCurrentUser(null);
+          }
+      } else if (currentUser?.role === UserRole.VIEWER && currentUser.data) {
+          const updatedUser = appState.systemUsers.find(u => u.id === (currentUser.data as SystemUser).id);
+          if (updatedUser) {
+              const prevUser = currentUser.data as SystemUser;
+              const changed =
+                  updatedUser.name !== prevUser.name ||
+                  updatedUser.pin !== prevUser.pin ||
+                  updatedUser.role !== prevUser.role ||
+                  updatedUser.canCreateSupervisors !== prevUser.canCreateSupervisors ||
+                  updatedUser.canManageWeeks !== prevUser.canManageWeeks ||
+                  JSON.stringify(updatedUser.assignedSupervisorIds || []) !== JSON.stringify(prevUser.assignedSupervisorIds || []) ||
+                  JSON.stringify(updatedUser.assignedFinancieraIds || []) !== JSON.stringify(prevUser.assignedFinancieraIds || []);
+              if (changed) {
+                  setCurrentUser(prev => prev ? { ...prev, role: updatedUser.role, data: updatedUser, name: updatedUser.name } : null);
+              }
           }
       }
-  }, [appState.supervisors, currentUser]);
+  }, [appState.supervisors, appState.systemUsers, currentUser, coreReady.supervisors]);
 
   // Auto-rotación de ciclos por financiera (solo ejecuta el ADMIN para evitar carreras entre dispositivos)
   const isAdvancingCycleRef = useRef(false);
@@ -692,9 +759,9 @@ const App: React.FC = () => {
                   const cycleStartDay = typeof fin.cycleStartDay === 'number' ? fin.cycleStartDay : 6;
                   const daysBeforeSaturday = (6 - cycleStartDay + 7) % 7;
 
-                  // El siguiente ciclo oficial de sábado a viernes
-                  // Próximo sábado (00:00:00)
-                  const nextStartDate = new Date(activeWeek.endDate + 1);
+                  // Compute next cycle start directly from activeWeek.startDate + 7 calendar days (avoids -1 day drift from endDate - 1000ms)
+                  const nextStartDate = new Date(activeWeek.startDate);
+                  nextStartDate.setDate(nextStartDate.getDate() + 7);
                   nextStartDate.setHours(0, 0, 0, 0);
 
                   // Fecha/hora de corte a partir de la cual debe abrirse el nuevo ciclo
@@ -711,20 +778,20 @@ const App: React.FC = () => {
                       const id = `W-${nextStartDate.getTime()}-${fin.id}`;
                       const name = `SEMANA DEL ${nextStartDate.toLocaleDateString('es-MX', { day: 'numeric', month: 'short' }).toUpperCase()} AL ${nextEndDate.toLocaleDateString('es-MX', { day: 'numeric', month: 'short' }).toUpperCase()}`;
 
-                      // 1. Desactivar la semana anterior (y cualquier otra de esta financiera que estuviera activa)
+                      // Atomic batch: deactivate old active weeks AND activate/create new week together
+                      const batch = writeBatch(db);
+                      const existingWeek = finWeeks.find(w => w.id === id || w.startDate === nextStartDate.getTime());
+                      const targetId = existingWeek ? existingWeek.id : id;
                       const allActive = finWeeks.filter(w => w.isActive);
                       for (const w of allActive) {
-                          if (w.id !== id) {
-                              await updateDoc(doc(db, 'weeks', w.id), { isActive: false });
+                          if (w.id !== targetId) {
+                              batch.update(doc(db, 'weeks', w.id), { isActive: false });
                           }
                       }
-
-                      // 2. Si ya existe en finWeeks, reactivarla; si no, crearla
-                      const existingWeek = finWeeks.find(w => w.id === id || w.startDate === nextStartDate.getTime());
                       if (existingWeek) {
-                          await updateDoc(doc(db, 'weeks', existingWeek.id), { isActive: true });
+                          batch.update(doc(db, 'weeks', existingWeek.id), { isActive: true });
                       } else {
-                          await setDoc(doc(db, 'weeks', id), {
+                          batch.set(doc(db, 'weeks', id), {
                               id,
                               name,
                               startDate: nextStartDate.getTime(),
@@ -734,6 +801,7 @@ const App: React.FC = () => {
                               financieraId: fin.id
                           });
                       }
+                      await batch.commit();
                   }
               }
           } catch (error) {
@@ -744,7 +812,7 @@ const App: React.FC = () => {
       };
 
       autoAdvanceCycles();
-  }, [appState.weeks, appState.financieras]);
+  }, [appState.weeks, appState.financieras, currentUserRole]);
 
   const forceRefresh = () => {
       if(confirm("¿Forzar actualización de datos?")) {
@@ -806,29 +874,34 @@ const App: React.FC = () => {
     return false;
   };
 
-  // Funciones de Negocio (Iguales)
+  // Funciones de Negocio
   const registerClient = async (qrId: string, data: Partial<Client>, isRenewal?: boolean, skipVisit?: boolean, originalClientId?: string) => {
-    if (currentUser?.role !== UserRole.SUPERVISOR) return;
+    if (currentUser?.role !== UserRole.SUPERVISOR) {
+      throw new Error("Solo una supervisora puede registrar clientes.");
+    }
+    const cleanQrId = (qrId || '').trim().toUpperCase();
+    if (!cleanQrId) {
+      throw new Error("El código QR es inválido.");
+    }
     const supervisor = currentUser.data as Supervisor;
-    const currentWeek = appState.weeks.find(w => w.isActive && w.financieraId === (supervisor.financieraId || ''));
+    const finId = supervisor.financieraId || '';
+    const currentWeek = appState.weeks.find(w => w.isActive && w.financieraId === finId);
     if (!currentWeek) {
-      alert("No hay una semana activa para esta financiera.");
-      return;
+      throw new Error("No hay una semana activa para esta financiera.");
     }
     const meta = await getDeviceMetadata();
-    const finId = supervisor.financieraId || '';
     const clientPayload = cleanUndefined({ 
       ...data, 
-      id: qrId, 
+      id: cleanQrId, 
       supervisorId: supervisor.id, 
-      registeredBySupervisorId: supervisor.id, // NEW: Track who registered them
-      financieraId: finId, // Inherit from supervisor
+      registeredBySupervisorId: supervisor.id,
+      financieraId: finId,
       registeredAt: Date.now(),
-      weekId: currentWeek.id, // NEW: Explicitly link to current active week
+      weekId: currentWeek.id,
       isRenewal: !!isRenewal,
       nameNormalized: normalizePersonName(data.name),
       searchTokens: buildSearchTokens({
-        id: qrId,
+        id: cleanQrId,
         name: data.name,
         cellphone: data.cellphone,
         address: data.address,
@@ -836,40 +909,47 @@ const App: React.FC = () => {
         avales: data.avales
       })
     });
-    await setDoc(doc(db, 'clients', qrId), clientPayload);
 
-    if (isRenewal && originalClientId && originalClientId !== qrId) {
-      try {
-        // Query previous visits
-        const visitsQuery = query(collection(db, 'visits'), where('clientId', '==', originalClientId));
-        const visitsSnap = await getDocs(visitsQuery);
-        const ops = visitsSnap.docs.map(visitDoc => (batch: ReturnType<typeof writeBatch>) => {
-          batch.update(visitDoc.ref, { clientId: qrId, financieraId: finId });
-        });
-        await commitBatchOperations(ops);
-
-        // Delete old client document
-        await deleteDoc(doc(db, 'clients', originalClientId));
-        setFetchedClients(prev => {
-          if (!(originalClientId in prev)) return prev;
-          const next = { ...prev };
-          delete next[originalClientId];
-          return next;
-        });
-      } catch (err) {
-        console.error("Error migrating visits or deleting old client:", err);
+    // Guard against silently overwriting an existing client (race / double submit / foreign QR)
+    const clientRef = doc(db, 'clients', cleanQrId);
+    await runTransaction(db, async (tx) => {
+      const existingSnap = await tx.get(clientRef);
+      if (existingSnap.exists()) {
+        throw new Error(`El código QR ${cleanQrId} ya está registrado en la base de datos.`);
       }
+      tx.set(clientRef, clientPayload);
+    });
+
+    setFetchedClients(prev => ({ ...prev, [cleanQrId]: clientPayload as Client }));
+
+    if (isRenewal && originalClientId && originalClientId !== cleanQrId) {
+      const cleanOldId = originalClientId.trim().toUpperCase();
+      // Query previous visits and migrate atomically with old client deletion (propagate errors!)
+      const visitsQuery = query(collection(db, 'visits'), where('clientId', '==', cleanOldId));
+      const visitsSnap = await getDocs(visitsQuery);
+      const ops: ((batch: ReturnType<typeof writeBatch>) => void)[] = visitsSnap.docs.map(visitDoc => (batch) => {
+        batch.update(visitDoc.ref, { clientId: cleanQrId, financieraId: finId });
+      });
+      ops.push((batch) => batch.delete(doc(db, 'clients', cleanOldId)));
+      await commitBatchOperations(ops);
+
+      setFetchedClients(prev => {
+        if (!(cleanOldId in prev)) return prev;
+        const next = { ...prev };
+        delete next[cleanOldId];
+        return next;
+      });
     }
 
     if (!skipVisit) {
       await addDoc(collection(db, 'visits'), { 
-        clientId: qrId, 
-        supervisorId: (currentUser.data as Supervisor).id, 
+        clientId: cleanQrId, 
+        supervisorId: supervisor.id, 
         financieraId: finId,
         weekId: currentWeek.id, 
         timestamp: Date.now(), 
-        latitude: data.latitude, 
-        longitude: data.longitude, 
+        latitude: data.latitude ?? 0, 
+        longitude: data.longitude ?? 0, 
         deviceMetadata: meta,
         isRenewal: !!isRenewal 
       });
@@ -877,141 +957,168 @@ const App: React.FC = () => {
   };
   const recordVisit = async (qrId: string, lat: number, lng: number) => {
     if (currentUser?.role !== UserRole.SUPERVISOR) throw new Error("Cerrado");
+    const cleanQrId = (qrId || '').trim().toUpperCase();
     const supervisor = currentUser.data as Supervisor;
     const finId = supervisor.financieraId || '';
     const currentWeek = appState.weeks.find(w => w.isActive && w.financieraId === finId);
     if (!currentWeek) throw new Error("Cerrado");
     const meta = await getDeviceMetadata();
-    await addDoc(collection(db, 'visits'), { clientId: qrId, supervisorId: (currentUser.data as Supervisor).id, financieraId: finId, weekId: currentWeek.id, timestamp: Date.now(), latitude: lat, longitude: lng, deviceMetadata: meta });
+    await addDoc(collection(db, 'visits'), { clientId: cleanQrId, supervisorId: supervisor.id, financieraId: finId, weekId: currentWeek.id, timestamp: Date.now(), latitude: lat, longitude: lng, deviceMetadata: meta });
   };
   const updateAvalVisit = async (clientId: string, url: string, lat: number, lng: number, index: number = 0, guarantees?: Guarantee[], photoUrl?: string, isComplete?: boolean) => {
-      const clientRef = doc(db, 'clients', clientId);
-      const clientDoc = mergedClients.find(c => c.id === clientId);
-      
-      const existingAvales = clientDoc?.avales ? [...clientDoc.avales] : [];
-      
-      // Ensure existingAvales has at least (index + 1) slots
-      while (existingAvales.length <= index) {
-          const isPrimary = existingAvales.length === 0;
-          existingAvales.push({
-              name: (isPrimary && clientDoc?.avalName) ? clientDoc.avalName : '',
-              address: (isPrimary && clientDoc?.avalAddress) ? clientDoc.avalAddress : '',
-              cellphone: (isPrimary && clientDoc?.avalCellphone) ? clientDoc.avalCellphone : '',
-              facadeUrl: (isPrimary && clientDoc?.avalFacadeUrl) ? clientDoc.avalFacadeUrl : '',
-              photoUrl: (isPrimary && clientDoc?.avalPhotoUrl) ? clientDoc.avalPhotoUrl : '',
-              latitude: (isPrimary && clientDoc?.avalLatitude) ? clientDoc.avalLatitude : 0,
-              longitude: (isPrimary && clientDoc?.avalLongitude) ? clientDoc.avalLongitude : 0,
-              visitTimestamp: (isPrimary && clientDoc?.avalVisitTimestamp) ? clientDoc.avalVisitTimestamp : undefined,
-              guarantees: []
+      if (!currentUser?.role) throw new Error("Sesión no iniciada");
+      const cleanId = clientId.trim().toUpperCase();
+      const clientRef = doc(db, 'clients', cleanId);
+      let updatedClientSnapshot: Client | null = null;
+
+      await runTransaction(db, async (tx) => {
+          const snap = await tx.get(clientRef);
+          if (!snap.exists()) {
+              throw new Error(`No se encontró el cliente ${cleanId} en la base de datos.`);
+          }
+          const clientDoc = { id: snap.id, ...snap.data() } as Client;
+          const existingAvales = Array.isArray(clientDoc.avales) ? [...clientDoc.avales] : [];
+
+          while (existingAvales.length <= index) {
+              const isPrimary = existingAvales.length === 0;
+              existingAvales.push({
+                  name: (isPrimary && clientDoc.avalName) ? clientDoc.avalName : '',
+                  address: (isPrimary && clientDoc.avalAddress) ? clientDoc.avalAddress : '',
+                  cellphone: (isPrimary && clientDoc.avalCellphone) ? clientDoc.avalCellphone : '',
+                  facadeUrl: (isPrimary && clientDoc.avalFacadeUrl) ? clientDoc.avalFacadeUrl : '',
+                  photoUrl: (isPrimary && clientDoc.avalPhotoUrl) ? clientDoc.avalPhotoUrl : '',
+                  latitude: (isPrimary && clientDoc.avalLatitude) ? clientDoc.avalLatitude : 0,
+                  longitude: (isPrimary && clientDoc.avalLongitude) ? clientDoc.avalLongitude : 0,
+                  visitTimestamp: (isPrimary && clientDoc.avalVisitTimestamp) ? clientDoc.avalVisitTimestamp : undefined,
+                  guarantees: []
+              });
+          }
+
+          const prevAval = existingAvales[index];
+          const nextFacade = url || prevAval.facadeUrl || (index === 0 ? clientDoc.avalFacadeUrl : '') || '';
+          const nextPhoto = photoUrl || prevAval.photoUrl || (index === 0 ? clientDoc.avalPhotoUrl : '') || '';
+          const nowTs = Date.now();
+
+          existingAvales[index] = cleanUndefined({
+              ...prevAval,
+              facadeUrl: nextFacade,
+              photoUrl: nextPhoto,
+              latitude: lat || prevAval.latitude || 0,
+              longitude: lng || prevAval.longitude || 0,
+              visitTimestamp: isComplete ? nowTs : prevAval.visitTimestamp,
+              guarantees: guarantees !== undefined ? guarantees : (prevAval.guarantees || [])
           });
-      }
 
-      existingAvales[index] = {
-          ...existingAvales[index],
-          facadeUrl: url || existingAvales[index].facadeUrl || '',
-          photoUrl: photoUrl || existingAvales[index].photoUrl || '',
-          latitude: lat || existingAvales[index].latitude || 0,
-          longitude: lng || existingAvales[index].longitude || 0,
-          visitTimestamp: isComplete ? Date.now() : existingAvales[index].visitTimestamp,
-          guarantees: guarantees !== undefined ? guarantees : (existingAvales[index].guarantees || [])
-      };
+          const updatePayload: Record<string, any> = cleanUndefined({
+              avales: existingAvales,
+              ...(index === 0 ? {
+                  avalFacadeUrl: nextFacade,
+                  avalPhotoUrl: nextPhoto,
+                  avalLatitude: lat || clientDoc.avalLatitude || existingAvales[0].latitude || 0,
+                  avalLongitude: lng || clientDoc.avalLongitude || existingAvales[0].longitude || 0,
+                  ...(isComplete ? { avalVisitTimestamp: nowTs } : {})
+              } : {})
+          });
 
-      const updatePayload: any = cleanUndefined({
-          avales: existingAvales,
-          ...(index === 0 ? {
-              avalFacadeUrl: url || clientDoc?.avalFacadeUrl || existingAvales[0].facadeUrl || '',
-              avalPhotoUrl: photoUrl || clientDoc?.avalPhotoUrl || existingAvales[0].photoUrl || '',
-              avalLatitude: lat || clientDoc?.avalLatitude || existingAvales[0].latitude || 0,
-              avalLongitude: lng || clientDoc?.avalLongitude || existingAvales[0].longitude || 0,
-              ...(isComplete ? { avalVisitTimestamp: Date.now() } : {})
-          } : {})
+          tx.update(clientRef, updatePayload);
+          updatedClientSnapshot = { ...clientDoc, ...updatePayload };
       });
 
-      await updateDoc(clientRef, updatePayload);
+      if (updatedClientSnapshot) {
+          setFetchedClients(prev => ({ ...prev, [cleanId]: updatedClientSnapshot! }));
+      }
   };
   const createNextWeek = async (financieraId: string) => {
-      // 1. Deactivate all currently active weeks for THIS financiera
+      if (currentUser?.role !== UserRole.ADMIN && currentUser?.role !== UserRole.VIEWER) {
+        throw new Error("Sin permiso para administrar semanas.");
+      }
       const activeWeeks = appState.weeks.filter(w => w.isActive && w.financieraId === financieraId);
-      for (const d of activeWeeks) await updateDoc(doc(db, 'weeks', d.id), { isActive: false });
-
-      // 2. Find the most recent week for THIS financiera to determine the next start date
       const lastWeek = appState.weeks
           .filter(w => w.financieraId === financieraId)
           .sort((a, b) => b.startDate - a.startDate)[0] || null;
 
       let nextStartDate: Date;
-
       if (lastWeek) {
-          // If a previous week exists, the next one starts the day after the previous one ended.
-          // Since previous ended on Friday, next starts on Saturday.
-          // We can just add 7 days to the previous start date to get the next Saturday.
           nextStartDate = new Date(lastWeek.startDate);
           nextStartDate.setDate(nextStartDate.getDate() + 7);
+          nextStartDate.setHours(0, 0, 0, 0);
       } else {
-          // If no previous week exists, find the most recent Saturday (or today if today is Saturday)
           const now = new Date();
-          const day = now.getDay(); // 0=Sun, 1=Mon, ..., 5=Fri, 6=Sat
-          
-          // Logic to find the *current* cycle's Saturday.
-          // If today is Saturday (6), we are at the start of the cycle.
-          // If today is Friday (5), we are at the end of the cycle (started last Saturday).
-          // If today is Sunday (0), we are in the cycle that started yesterday (Saturday).
-          
-          // We want to go back to the most recent Saturday.
-          // diff = (day + 1) % 7 is:
-          // Sat(6) -> (7)%7 = 0. Correct.
-          // Fri(5) -> (6)%7 = 6. Correct (go back 6 days).
-          // Sun(0) -> (1)%7 = 1. Correct (go back 1 day).
-          
-          const diff = (day + 1) % 7;
+          const diff = (now.getDay() + 1) % 7;
           nextStartDate = new Date(now);
           nextStartDate.setDate(now.getDate() - diff);
           nextStartDate.setHours(0, 0, 0, 0);
       }
 
-      // Calculate End Date (Friday)
-      // Start (Sat) + 6 days = End (Fri)
       const nextEndDate = new Date(nextStartDate);
       nextEndDate.setDate(nextStartDate.getDate() + 6);
       nextEndDate.setHours(23, 59, 59, 999);
 
       const id = `W-${nextStartDate.getTime()}-${financieraId}`;
+      const existing = appState.weeks.find(w => w.id === id);
       const name = `SEMANA DEL ${nextStartDate.toLocaleDateString('es-MX', { day: 'numeric', month: 'short' }).toUpperCase()} AL ${nextEndDate.toLocaleDateString('es-MX', { day: 'numeric', month: 'short' }).toUpperCase()}`;
 
-      await setDoc(doc(db, 'weeks', id), { 
-          id, 
-          name, 
-          startDate: nextStartDate.getTime(), 
-          endDate: nextEndDate.getTime(),
-          isActive: true, 
-          createdAt: Date.now(),
-          financieraId
-      });
+      const batch = writeBatch(db);
+      for (const d of activeWeeks) {
+        if (d.id !== id) batch.update(doc(db, 'weeks', d.id), { isActive: false });
+      }
+      if (existing) {
+        batch.update(doc(db, 'weeks', existing.id), { isActive: true });
+      } else {
+        batch.set(doc(db, 'weeks', id), { 
+            id, 
+            name, 
+            startDate: nextStartDate.getTime(), 
+            endDate: nextEndDate.getTime(),
+            isActive: true, 
+            createdAt: Date.now(),
+            financieraId
+        });
+      }
+      await batch.commit();
   };
   const addManualWeek = async (name: string, startDateTs: number, financieraId: string) => {
+      if (currentUser?.role !== UserRole.ADMIN && currentUser?.role !== UserRole.VIEWER) {
+        throw new Error("Sin permiso para administrar semanas.");
+      }
+      const startDate = new Date(startDateTs);
+      startDate.setHours(0, 0, 0, 0);
+      const endDate = new Date(startDate);
+      endDate.setDate(startDate.getDate() + 6);
+      endDate.setHours(23, 59, 59, 999);
+      const id = `W-${startDate.getTime()}-${Date.now()}-${financieraId}`;
+      const batch = writeBatch(db);
       const activeWeeks = appState.weeks.filter(w => w.isActive && w.financieraId === financieraId);
-      for (const d of activeWeeks) await updateDoc(doc(db, 'weeks', d.id), { isActive: false });
-      const endDateTs = startDateTs + (7 * 24 * 60 * 60 * 1000) - 1000;
-      const id = `W-${startDateTs}-${Date.now()}-${financieraId}`;
-      await setDoc(doc(db, 'weeks', id), { id, name: name.toUpperCase(), startDate: startDateTs, endDate: endDateTs, isActive: true, createdAt: Date.now(), financieraId });
+      for (const d of activeWeeks) batch.update(doc(db, 'weeks', d.id), { isActive: false });
+      batch.set(doc(db, 'weeks', id), { id, name: name.trim().toUpperCase(), startDate: startDate.getTime(), endDate: endDate.getTime(), isActive: true, createdAt: Date.now(), financieraId });
+      await batch.commit();
   };
   const deleteWeek = async (weekId: string) => { await deleteDoc(doc(db, 'weeks', weekId)); };
   const closeCurrentWeek = async (financieraId: string) => { 
       const activeWeeks = appState.weeks.filter(w => w.isActive && w.financieraId === financieraId);
-      for (const d of activeWeeks) await updateDoc(doc(db, 'weeks', d.id), { isActive: false });
+      const batch = writeBatch(db);
+      for (const d of activeWeeks) batch.update(doc(db, 'weeks', d.id), { isActive: false });
+      await batch.commit();
   };
   const reopenWeek = async (weekId: string, financieraId: string) => {
       const activeWeeks = appState.weeks.filter(w => w.isActive && w.financieraId === financieraId);
-      for (const d of activeWeeks) await updateDoc(doc(db, 'weeks', d.id), { isActive: false });
-      await updateDoc(doc(db, 'weeks', weekId), { isActive: true });
+      const batch = writeBatch(db);
+      for (const d of activeWeeks) {
+        if (d.id !== weekId) batch.update(doc(db, 'weeks', d.id), { isActive: false });
+      }
+      batch.update(doc(db, 'weeks', weekId), { isActive: true });
+      await batch.commit();
   };
   const addSupervisor = async (name: string, pin: string, canEditClients: boolean, canArchiveClients: boolean, canEditPhotos: boolean, financieraId: string, birthDay?: number, birthMonth?: number) => { 
     const docRef = await addDoc(collection(db, 'supervisors'), { name, pin, canEditClients, canArchiveClients, canEditPhotos, financieraId, birthDay: birthDay || null, birthMonth: birthMonth || null, createdAt: Date.now(), loginHistory: [] }); 
     if (currentUser?.role === UserRole.VIEWER) {
       const sysUser = currentUser.data as SystemUser;
-      await updateDoc(doc(db, 'system_users', sysUser.id), {
-        assignedSupervisorIds: [...sysUser.assignedSupervisorIds, docRef.id]
-      });
+      // Use arrayUnion to avoid race condition; only add to explicit supervisor list if viewer already uses supervisor-scoped assignment
+      if (Array.isArray(sysUser.assignedSupervisorIds) && sysUser.assignedSupervisorIds.length > 0) {
+        await updateDoc(doc(db, 'system_users', sysUser.id), {
+          assignedSupervisorIds: arrayUnion(docRef.id)
+        });
+      }
     }
   };
   const updateSupervisor = async (id: string, name: string, pin: string, canEditClients: boolean, canArchiveClients: boolean, canEditPhotos: boolean, financieraId: string, birthDay?: number, birthMonth?: number) => { await updateDoc(doc(db, 'supervisors', id), { name, pin, canEditClients, canArchiveClients, canEditPhotos, financieraId, birthDay: birthDay || null, birthMonth: birthMonth || null }); };
@@ -1063,9 +1170,9 @@ const App: React.FC = () => {
       appName, 
       registrationRules: rules, 
       versionName: vName || `v${VERSION}`, 
-      versionColor: vColor,
-      adminDesignVersion: designVersion || 'v1'
+      versionColor: vColor
     };
+    if (designVersion !== undefined) payload.adminDesignVersion = designVersion;
     if (logoUrl !== undefined) payload.logoUrl = logoUrl;
     if (logoGifUrl !== undefined) payload.logoGifUrl = logoGifUrl;
     if (footerLogoUrl !== undefined) payload.footerLogoUrl = footerLogoUrl;
@@ -1086,24 +1193,123 @@ const App: React.FC = () => {
       forceUpdateVersionName: versionName || appState.settings?.versionName || `v${VERSION}`
     }, { merge: true });
   };
-  const generateQRCodes = async (count: number, prefix: string, financieraId: string) => {
-    const codes = []; 
-    let currentSeqStr = appState.settings.nextSequence;
-    let currentSeqNum = parseInt(currentSeqStr, 10);
-    const totalLength = currentSeqStr.length;
-
-    for (let i = 0; i < count; i++) {
-        const nextNum = currentSeqNum + i;
-        const nextStr = nextNum.toString().padStart(totalLength, '0');
-        codes.push(`${prefix}${nextStr}`);
+  const generateQRCodes = async (count: number, prefix: string, financieraId: string, startSequence?: string) => {
+    if (currentUser?.role !== UserRole.ADMIN && currentUser?.role !== UserRole.VIEWER) {
+      throw new Error("Sin permiso para generar códigos QR.");
     }
-    
-    // Calculate next starting sequence
-    const newNextNum = currentSeqNum + count;
-    const newNextStr = newNextNum.toString().padStart(totalLength, '0');
+    const safeCount = Math.floor(Number(count));
+    if (!Number.isInteger(safeCount) || safeCount < 1 || safeCount > 5000) {
+      throw new Error("La cantidad de códigos debe ser un entero entre 1 y 5000.");
+    }
+    const cleanPrefix = (prefix || '').trim().toUpperCase();
+    if (!cleanPrefix) {
+      throw new Error("El prefijo QR no puede estar vacío.");
+    }
+    if (startSequence !== undefined && startSequence.trim() !== '' && !/^\d+$/.test(startSequence.trim())) {
+      throw new Error(`El número inicial "${startSequence}" debe contener solo dígitos.`);
+    }
 
-    await addDoc(collection(db, 'qr_batches'), { id: `B-${Date.now()}`, codes, createdAt: Date.now(), financieraId });
-    await updateDoc(doc(db, 'settings', 'global'), { nextSequence: newNextStr });
+    // Collect existing codes for THIS financiera + latest batch sequence (by createdAt, NOT historical max outlier)
+    const existingCodesSet = new Set<string>();
+    const prefixLower = cleanPrefix.toLowerCase();
+    const finBatchesSorted = appState.qrBatches
+      .filter(b => b.financieraId === financieraId && Array.isArray(b.codes))
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+
+    let latestBatchMaxNum = -1;
+    let latestBatchPad = 0;
+    for (const b of finBatchesSorted) {
+      let foundMatchingInBatch = false;
+      for (const rawCode of b.codes) {
+        if (typeof rawCode !== 'string') continue;
+        const trimmed = rawCode.trim();
+        existingCodesSet.add(trimmed.toUpperCase());
+        if (latestBatchMaxNum === -1 || !foundMatchingInBatch) {
+          // Only inspect the most recent batch that contains this prefix
+          if (!trimmed.toLowerCase().startsWith(prefixLower)) continue;
+          const suffix = trimmed.slice(cleanPrefix.length);
+          if (/^\d+$/.test(suffix)) {
+            const n = parseInt(suffix, 10);
+            if (Number.isSafeInteger(n) && n > latestBatchMaxNum) {
+              latestBatchMaxNum = n;
+              latestBatchPad = suffix.length;
+              foundMatchingInBatch = true;
+            }
+          }
+        }
+      }
+      if (latestBatchMaxNum >= 0) break;
+    }
+    // Still collect remaining codes for exact-collision protection
+    for (const b of finBatchesSorted) {
+      for (const rawCode of b.codes) {
+        if (typeof rawCode === 'string') existingCodesSet.add(rawCode.trim().toUpperCase());
+      }
+    }
+
+    const finRef = financieraId ? doc(db, 'financieras', financieraId) : null;
+    const settingsRef = doc(db, 'settings', 'global');
+    const batchId = `B-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+    const batchRef = doc(db, 'qr_batches', batchId);
+
+    await runTransaction(db, async (tx) => {
+      let currentSeqStr = '';
+      if (startSequence && startSequence.trim() !== '') {
+        currentSeqStr = startSequence.trim();
+      } else if (finRef) {
+        const finSnap = await tx.get(finRef);
+        const finData = finSnap.exists() ? (finSnap.data() as Financiera) : undefined;
+        const samePrefix = !finData?.qrPrefix || finData.qrPrefix.toUpperCase() === cleanPrefix;
+        if (samePrefix && finData?.qrNextSequence && /^\d+$/.test(finData.qrNextSequence.trim())) {
+          currentSeqStr = finData.qrNextSequence.trim();
+        } else if (latestBatchMaxNum >= 0) {
+          currentSeqStr = String(latestBatchMaxNum + 1).padStart(latestBatchPad || 1, '0');
+        } else {
+          const settingsSnap = await tx.get(settingsRef);
+          currentSeqStr = String(
+            (settingsSnap.exists() ? settingsSnap.data()?.nextSequence : appState.settings.nextSequence) ?? '1'
+          ).trim();
+        }
+      } else {
+        const settingsSnap = await tx.get(settingsRef);
+        currentSeqStr = String(
+          (settingsSnap.exists() ? settingsSnap.data()?.nextSequence : appState.settings.nextSequence) ?? ''
+        ).trim();
+      }
+
+      if (!/^\d+$/.test(currentSeqStr)) {
+        throw new Error(`La secuencia actual "${currentSeqStr}" no es numérica válida.`);
+      }
+
+      const currentSeqNum = parseInt(currentSeqStr, 10);
+      const totalLength = currentSeqStr.length;
+
+      if (!Number.isSafeInteger(currentSeqNum) || currentSeqNum < 0) {
+        throw new Error("La secuencia numérica está fuera de rango.");
+      }
+
+      const codes: string[] = [];
+      let firstCollision: string | null = null;
+      for (let i = 0; i < safeCount; i++) {
+        const code = `${cleanPrefix}${(currentSeqNum + i).toString().padStart(totalLength, '0')}`;
+        if (!firstCollision && existingCodesSet.has(code.toUpperCase())) {
+          firstCollision = code;
+        }
+        codes.push(code);
+      }
+      if (firstCollision) {
+        throw new Error(`El código ${firstCollision} ya existe en un lote previo de esta financiera. Ajusta el número inicial para evitar duplicados.`);
+      }
+
+      const newNextStr = (currentSeqNum + safeCount).toString().padStart(totalLength, '0');
+
+      tx.set(batchRef, { id: batchId, codes, createdAt: Date.now(), financieraId });
+      if (finRef) {
+        tx.update(finRef, { qrPrefix: cleanPrefix, qrNextSequence: newNextStr });
+      } else {
+        tx.set(settingsRef, { nextSequence: newNextStr }, { merge: true });
+      }
+    });
   };
   const addSystemUser = async (name: string, pin: string, ids: string[], canCreateSupervisors: boolean, canManageWeeks: boolean, assignedFinancieraIds: string[], role: UserRole) => { 
     await addDoc(collection(db, 'system_users'), { 
@@ -1148,64 +1354,93 @@ const App: React.FC = () => {
   };
 
   const mergeClients = async (sourceOldClientId: string, targetNewClientId: string, suppressAlert = false) => {
+    if (currentUser?.role !== UserRole.ADMIN) {
+      throw new Error("Solo el administrador principal puede unificar clientes.");
+    }
+    const oldId = (sourceOldClientId || '').trim().toUpperCase();
+    const newId = (targetNewClientId || '').trim().toUpperCase();
+    if (!oldId || !newId || oldId === newId) {
+      throw new Error("IDs inválidos para unificar.");
+    }
     try {
-      // 1. Re-link visits from old client to new client
-      const visitsQuery = query(collection(db, 'visits'), where('clientId', '==', sourceOldClientId));
+      const oldDocRef = doc(db, 'clients', oldId);
+      const newDocRef = doc(db, 'clients', newId);
+      const [oldSnap, newSnap] = await Promise.all([getDoc(oldDocRef), getDoc(newDocRef)]);
+
+      if (!oldSnap.exists()) {
+        throw new Error(`El cliente origen ${oldId} no existe.`);
+      }
+      if (!newSnap.exists()) {
+        throw new Error(`El cliente destino ${newId} no existe. Se abortó la unificación para no perder datos.`);
+      }
+
+      const oldData = oldSnap.data() as Client;
+      const newData = newSnap.data() as Client;
+
+      // 1. Re-link visits from old client to new client (only after verifying both docs exist!)
+      const visitsQuery = query(collection(db, 'visits'), where('clientId', '==', oldId));
       const visitsSnap = await getDocs(visitsQuery);
       if (!visitsSnap.empty) {
         const ops = visitsSnap.docs.map(visitDoc => (batch: ReturnType<typeof writeBatch>) => {
-          batch.update(visitDoc.ref, { clientId: targetNewClientId });
+          batch.update(visitDoc.ref, { clientId: newId, financieraId: newData.financieraId || oldData.financieraId || '' });
         });
         await commitBatchOperations(ops);
       }
 
-      // 2. Inherit photos, avales, or comments if missing in the new record
-      const oldDocRef = doc(db, 'clients', sourceOldClientId);
-      const newDocRef = doc(db, 'clients', targetNewClientId);
-      const oldSnap = await getDoc(oldDocRef);
-      const newSnap = await getDoc(newDocRef);
-
-      if (oldSnap.exists() && newSnap.exists()) {
-        const oldData = oldSnap.data() as Client;
-        const newData = newSnap.data() as Client;
-
-        const updates: Partial<Client> = {
-          isRenewal: true
-        };
-        if (!newData.clientPhotoUrl && oldData.clientPhotoUrl) updates.clientPhotoUrl = oldData.clientPhotoUrl;
-        if (!newData.facadeUrl && oldData.facadeUrl) updates.facadeUrl = oldData.facadeUrl;
-        if (!newData.avalPhotoUrl && oldData.avalPhotoUrl) updates.avalPhotoUrl = oldData.avalPhotoUrl;
-        if (!newData.avalFacadeUrl && oldData.avalFacadeUrl) updates.avalFacadeUrl = oldData.avalFacadeUrl;
-        if ((!newData.avales || newData.avales.length === 0) && oldData.avales && oldData.avales.length > 0) {
-          updates.avales = oldData.avales;
-        }
-        if (!newData.comments && oldData.comments) updates.comments = oldData.comments;
-
-        await updateDoc(newDocRef, updates);
+      // 2. Inherit all missing fields from old client without overwriting destination data
+      const updates: Record<string, any> = {
+        isRenewal: true
+      };
+      if (!newData.clientPhotoUrl && oldData.clientPhotoUrl) updates.clientPhotoUrl = oldData.clientPhotoUrl;
+      if (!newData.facadeUrl && oldData.facadeUrl) updates.facadeUrl = oldData.facadeUrl;
+      if (!newData.address && oldData.address) updates.address = oldData.address;
+      if (!newData.cellphone && oldData.cellphone) updates.cellphone = oldData.cellphone;
+      if ((!newData.creditAmount || newData.creditAmount <= 0) && oldData.creditAmount) updates.creditAmount = oldData.creditAmount;
+      if ((!newData.guarantees || newData.guarantees.length === 0) && oldData.guarantees && oldData.guarantees.length > 0) {
+        updates.guarantees = oldData.guarantees;
       }
+      if (!newData.avalName && oldData.avalName) updates.avalName = oldData.avalName;
+      if (!newData.avalAddress && oldData.avalAddress) updates.avalAddress = oldData.avalAddress;
+      if (!newData.avalCellphone && oldData.avalCellphone) updates.avalCellphone = oldData.avalCellphone;
+      if (!newData.avalPhotoUrl && oldData.avalPhotoUrl) updates.avalPhotoUrl = oldData.avalPhotoUrl;
+      if (!newData.avalFacadeUrl && oldData.avalFacadeUrl) updates.avalFacadeUrl = oldData.avalFacadeUrl;
+      if (!newData.avalLatitude && oldData.avalLatitude) updates.avalLatitude = oldData.avalLatitude;
+      if (!newData.avalLongitude && oldData.avalLongitude) updates.avalLongitude = oldData.avalLongitude;
+      if (!newData.avalVisitTimestamp && oldData.avalVisitTimestamp) updates.avalVisitTimestamp = oldData.avalVisitTimestamp;
+      if ((!newData.avales || newData.avales.length === 0) && oldData.avales && oldData.avales.length > 0) {
+        updates.avales = oldData.avales;
+      }
+      if (!newData.comments && oldData.comments) updates.comments = oldData.comments;
 
-      // 3. Delete old client record
+      const mergedForTokens = {
+        id: newId,
+        name: newData.name,
+        cellphone: updates.cellphone ?? newData.cellphone,
+        address: updates.address ?? newData.address,
+        avalName: updates.avalName ?? newData.avalName,
+        avales: updates.avales ?? newData.avales
+      };
+      updates.nameNormalized = normalizePersonName(mergedForTokens.name);
+      updates.searchTokens = buildSearchTokens(mergedForTokens);
+
+      await updateDoc(newDocRef, cleanUndefined(updates));
+
+      // 3. Delete old client record only after destination update succeeded
       await deleteDoc(oldDocRef);
 
-      // 4. Update local state & fetched cache
+      // 4. Update local state & fetched cache unconditionally for target
       setFetchedClients(prev => {
-        if (!(sourceOldClientId in prev)) return prev;
         const next = { ...prev };
-        delete next[sourceOldClientId];
-        if (next[targetNewClientId]) {
-          next[targetNewClientId] = { ...next[targetNewClientId], isRenewal: true };
+        delete next[oldId];
+        if (next[newId]) {
+          next[newId] = { ...next[newId], ...updates };
         }
         return next;
       });
       setAppState(prev => ({
         ...prev,
-        clients: prev.clients.filter(c => c.id !== sourceOldClientId).map(c => {
-          if (c.id === targetNewClientId) {
-            return { ...c, isRenewal: true };
-          }
-          return c;
-        }),
-        visits: prev.visits.map(v => v.clientId === sourceOldClientId ? { ...v, clientId: targetNewClientId } : v)
+        clients: prev.clients.filter(c => c.id !== oldId).map(c => c.id === newId ? { ...c, ...updates } : c),
+        visits: prev.visits.map(v => v.clientId === oldId ? { ...v, clientId: newId } : v)
       }));
 
       if (!suppressAlert) {
@@ -1254,7 +1489,6 @@ const App: React.FC = () => {
       tasks.push(
         getDoc(doc(db, 'clients', upper))
           .then(snap => snap.exists() ? [{ id: snap.id, ...snap.data() } as Client] : [])
-          .catch(() => [])
       );
     }
 
@@ -1264,10 +1498,9 @@ const App: React.FC = () => {
         collection(db, 'clients'),
         where('name', '>=', upper),
         where('name', '<=', upper + '\uf8ff'),
-        limit(50)
+        limit(120)
       ))
         .then(snap => snap.docs.map(d => ({ id: d.id, ...d.data() } as Client)))
-        .catch(() => [])
     );
 
     // 3. Accent-free prefix match on name (in case query differs from stored accented chars)
@@ -1277,24 +1510,22 @@ const App: React.FC = () => {
           collection(db, 'clients'),
           where('name', '>=', norm),
           where('name', '<=', norm + '\uf8ff'),
-          limit(50)
+          limit(120)
         ))
           .then(snap => snap.docs.map(d => ({ id: d.id, ...d.data() } as Client)))
-          .catch(() => [])
       );
     }
 
-    // 4. Token search (finds surnames / middle names / accent-insensitive on documents saved with searchTokens)
+    // 4. Token search (finds surnames / middle names / avales / address / accent-insensitive)
     if (words.length > 0) {
       const longestWord = [...words].sort((a, b) => b.length - a.length)[0];
       tasks.push(
         getDocs(query(
           collection(db, 'clients'),
           where('searchTokens', 'array-contains', longestWord),
-          limit(50)
+          limit(120)
         ))
           .then(snap => snap.docs.map(d => ({ id: d.id, ...d.data() } as Client)))
-          .catch(() => [])
       );
     }
 
@@ -1304,45 +1535,53 @@ const App: React.FC = () => {
         getDocs(query(
           collection(db, 'clients'),
           where('cellphone', '==', digitsOnly),
-          limit(20)
+          limit(50)
         ))
           .then(snap => snap.docs.map(d => ({ id: d.id, ...d.data() } as Client)))
-          .catch(() => [])
       );
     }
 
-    try {
-      const settled = await Promise.all(tasks);
-      const uniqueById = new Map<string, Client>();
-      for (const batch of settled) {
-        for (const c of batch) {
-          if (scopedFinancieraId && c.financieraId !== scopedFinancieraId) continue;
-          uniqueById.set(c.id, c);
-        }
-      }
-      // If multi-word token search returned broader matches, refine client-side
-      const results = Array.from(uniqueById.values()).filter(c => {
-        if (c.id.toUpperCase() === upper) return true;
-        if (isPhoneLike && (c.cellphone || '').replace(/\D/g, '').includes(digitsOnly)) return true;
-        const cNorm = normalizePersonName(c.name);
-        if (words.length <= 1) return true;
-        return words.every(w => cNorm.includes(w));
-      });
-
-      if (results.length > 0) {
-        setFetchedClients(prev => {
-          const next = { ...prev };
-          for (const res of results) {
-            next[res.id] = res;
-          }
-          return next;
-        });
-      }
-      return results;
-    } catch (error) {
-      console.error("Error searching clients by name:", error);
-      return [];
+    const settled = await Promise.allSettled(tasks);
+    const fulfilledBatches = settled
+      .filter((r): r is PromiseFulfilledResult<Client[]> => r.status === 'fulfilled')
+      .map(r => r.value);
+    if (fulfilledBatches.length === 0) {
+      const firstErr = (settled[0] as PromiseRejectedResult)?.reason;
+      console.error("Error searching clients by name:", firstErr);
+      throw firstErr || new Error("No se pudo consultar el servidor.");
     }
+
+    const uniqueById = new Map<string, Client>();
+    for (const batch of fulfilledBatches) {
+      for (const c of batch) {
+        if (scopedFinancieraId && c.financieraId !== scopedFinancieraId) continue;
+        uniqueById.set(c.id, c);
+      }
+    }
+    // Refine multi-word matches across client name, address, and avales
+    const results = Array.from(uniqueById.values()).filter(c => {
+      if (c.id.toUpperCase() === upper) return true;
+      if (isPhoneLike && (c.cellphone || '').replace(/\D/g, '').includes(digitsOnly)) return true;
+      if (words.length <= 1) return true;
+      const haystack = [
+        c.name,
+        c.address,
+        c.avalName,
+        ...(Array.isArray(c.avales) ? c.avales.map(a => a?.name) : [])
+      ].filter(Boolean).map(normalizePersonName).join(' ');
+      return words.every(w => haystack.includes(w));
+    });
+
+    if (results.length > 0) {
+      setFetchedClients(prev => {
+        const next = { ...prev };
+        for (const res of results) {
+          next[res.id] = res;
+        }
+        return next;
+      });
+    }
+    return results;
   }, []);
 
   const addFinanciera = async (name: string, minGuarantees?: number, requireClientPhoto?: boolean, requireFacade?: boolean, logoUrl?: string, guarantorRules?: GuarantorRange[], logoGifUrl?: string, requireGuaranteesForAval?: boolean, minGuaranteesForAval?: number, requireGuarantorPhoto?: boolean, requireGuarantorFacade?: boolean, maxClientActiveLoans?: number, maxAvalRegistrations?: number, maxClientAsAval?: number, birthdayPetUrl?: string, cycleStartDay?: number) => { 
@@ -1368,24 +1607,23 @@ const App: React.FC = () => {
   };
   
   const updateFinanciera = async (id: string, name: string, minGuarantees?: number, requireClientPhoto?: boolean, requireFacade?: boolean, logoUrl?: string, guarantorRules?: GuarantorRange[], logoGifUrl?: string, requireGuaranteesForAval?: boolean, minGuaranteesForAval?: number, requireGuarantorPhoto?: boolean, requireGuarantorFacade?: boolean, maxClientActiveLoans?: number, maxAvalRegistrations?: number, maxClientAsAval?: number, birthdayPetUrl?: string, cycleStartDay?: number) => { 
-    await updateDoc(doc(db, 'financieras', id), { 
-      name: name.toUpperCase(), 
-      minGuarantees, 
-      requireClientPhoto, 
-      requireFacade, 
-      logoUrl, 
-      guarantorRules, 
-      logoGifUrl: logoGifUrl || '', 
-      requireGuaranteesForAval: !!requireGuaranteesForAval, 
-      minGuaranteesForAval: minGuaranteesForAval || 0, 
-      requireGuarantorPhoto: !!requireGuarantorPhoto,
-      requireGuarantorFacade: requireGuarantorFacade !== false,
-      maxClientActiveLoans: maxClientActiveLoans ?? 1,
-      maxAvalRegistrations: maxAvalRegistrations ?? 2,
-      maxClientAsAval: maxClientAsAval ?? 2,
-      birthdayPetUrl: birthdayPetUrl || '',
-      cycleStartDay: typeof cycleStartDay === 'number' ? cycleStartDay : 6
-    }); 
+    const payload: Record<string, any> = { name: name.trim().toUpperCase() };
+    if (minGuarantees !== undefined) payload.minGuarantees = minGuarantees;
+    if (requireClientPhoto !== undefined) payload.requireClientPhoto = requireClientPhoto;
+    if (requireFacade !== undefined) payload.requireFacade = requireFacade;
+    if (logoUrl !== undefined) payload.logoUrl = logoUrl;
+    if (guarantorRules !== undefined) payload.guarantorRules = guarantorRules;
+    if (logoGifUrl !== undefined) payload.logoGifUrl = logoGifUrl;
+    if (requireGuaranteesForAval !== undefined) payload.requireGuaranteesForAval = !!requireGuaranteesForAval;
+    if (minGuaranteesForAval !== undefined) payload.minGuaranteesForAval = minGuaranteesForAval;
+    if (requireGuarantorPhoto !== undefined) payload.requireGuarantorPhoto = !!requireGuarantorPhoto;
+    if (requireGuarantorFacade !== undefined) payload.requireGuarantorFacade = requireGuarantorFacade;
+    if (maxClientActiveLoans !== undefined) payload.maxClientActiveLoans = maxClientActiveLoans;
+    if (maxAvalRegistrations !== undefined) payload.maxAvalRegistrations = maxAvalRegistrations;
+    if (maxClientAsAval !== undefined) payload.maxClientAsAval = maxClientAsAval;
+    if (birthdayPetUrl !== undefined) payload.birthdayPetUrl = birthdayPetUrl;
+    if (cycleStartDay !== undefined) payload.cycleStartDay = cycleStartDay;
+    await updateDoc(doc(db, 'financieras', id), cleanUndefined(payload)); 
   };
   const deleteFinanciera = async (id: string) => { await deleteDoc(doc(db, 'financieras', id)); };
   
@@ -1406,10 +1644,17 @@ const App: React.FC = () => {
   const deleteApiKey = async (id: string) => { await deleteDoc(doc(db, 'api_keys', id)); };
 
   const deleteQRBatch = async (batchId: string) => { 
-      const q = query(collection(db, 'qr_batches'), where('id', '==', batchId));
-      const snapshot = await getDocs(q);
-      const ops = snapshot.docs.map(d => (batch: ReturnType<typeof writeBatch>) => batch.delete(d.ref));
-      await commitBatchOperations(ops);
+      const ops: ((batch: ReturnType<typeof writeBatch>) => void)[] = [];
+      const directRef = doc(db, 'qr_batches', batchId);
+      const directSnap = await getDoc(directRef);
+      if (directSnap.exists()) {
+        ops.push(batch => batch.delete(directRef));
+      } else {
+        const q = query(collection(db, 'qr_batches'), where('id', '==', batchId));
+        const snapshot = await getDocs(q);
+        snapshot.docs.forEach(d => ops.push(batch => batch.delete(d.ref)));
+      }
+      if (ops.length > 0) await commitBatchOperations(ops);
   };
 
   const migrateWeeksToLaFortuna = async () => {
@@ -1455,30 +1700,45 @@ const App: React.FC = () => {
   };
 
   const updateClient = async (clientId: string, data: Partial<Client>) => {
+    const cleanId = clientId.trim().toUpperCase();
     if (currentUser?.role === UserRole.SUPERVISOR) {
-        // Check if supervisor has permission (allow archive/unarchive when canArchiveClients is granted)
         const sup = currentUser.data as Supervisor;
         const keys = Object.keys(data);
         const isArchiveToggleOnly =
             keys.includes('isArchived') &&
-            keys.every(k => k === 'isArchived' || (data.isArchived === false && (k === 'weekId' || k === 'registeredAt')));
+            keys.every(k => k === 'isArchived' || (data.isArchived === false && (k === 'weekId' || k === 'reactivatedAt' || k === 'reactivatedWeekId')));
+        const PHOTO_KEYS = new Set(['facadeUrl', 'clientPhotoUrl', 'avalFacadeUrl', 'avalPhotoUrl', 'avales']);
+        const isPhotoUpdateOnly = keys.length > 0 && keys.every(k => PHOTO_KEYS.has(k));
         const allowed = isArchiveToggleOnly
             ? Boolean(sup.canArchiveClients || sup.canEditClients)
-            : Boolean(sup.canEditClients);
+            : isPhotoUpdateOnly
+              ? Boolean(sup.canEditPhotos || sup.canEditClients)
+              : Boolean(sup.canEditClients);
         if (!allowed) {
-            alert("No tienes permiso para editar clientes. Contacta a un administrador.");
-            return;
+            throw new Error("No tienes permiso para realizar esta acción sobre el cliente.");
+        }
+        // When unarchiving, enforce the supervisor financiera's actual active week
+        if (isArchiveToggleOnly && data.isArchived === false && data.weekId) {
+            const activeWeek = appState.weeks.find(w => w.isActive && w.financieraId === (sup.financieraId || ''));
+            if (!activeWeek || data.weekId !== activeWeek.id) {
+                throw new Error("Solo se puede reactivar en la semana activa actual de tu financiera.");
+            }
         }
     } else if (currentUser?.role !== UserRole.ADMIN && currentUser?.role !== UserRole.VIEWER) {
-        alert("No tienes permiso para editar clientes.");
-        return;
+        throw new Error("No tienes permiso para editar clientes.");
     }
     try {
-      const existing = mergedClients.find(c => c.id === clientId);
+      const clientRef = doc(db, 'clients', cleanId);
+      let existing = mergedClients.find(c => c.id === cleanId);
+      const needsTokens = data.name !== undefined || data.cellphone !== undefined || data.address !== undefined || data.avalName !== undefined || data.avales !== undefined;
+      if (needsTokens && !existing) {
+        const snap = await getDoc(clientRef);
+        if (snap.exists()) existing = { id: snap.id, ...snap.data() } as Client;
+      }
       const enriched: Record<string, any> = { ...data };
-      if (data.name !== undefined || data.cellphone !== undefined || data.avalName !== undefined || data.avales !== undefined) {
+      if (needsTokens) {
         const mergedForTokens = {
-          id: clientId,
+          id: cleanId,
           name: data.name ?? existing?.name,
           cellphone: data.cellphone ?? existing?.cellphone,
           address: data.address ?? existing?.address,
@@ -1489,10 +1749,10 @@ const App: React.FC = () => {
         enriched.searchTokens = buildSearchTokens(mergedForTokens);
       }
       const sanitized = cleanUndefined(enriched);
-      await updateDoc(doc(db, 'clients', clientId), sanitized);
+      await updateDoc(clientRef, sanitized);
       setFetchedClients(prev => {
-        if (!prev[clientId]) return prev;
-        return { ...prev, [clientId]: { ...prev[clientId], ...sanitized } };
+        if (!prev[cleanId]) return prev;
+        return { ...prev, [cleanId]: applyPatchToLocalClient(prev[cleanId], sanitized) };
       });
     } catch (error) {
       console.error("Error al actualizar cliente en Firestore:", error);
@@ -1502,33 +1762,29 @@ const App: React.FC = () => {
   };
 
   const moveClientsToWeek = async (clientIds: string[], targetWeekId: string) => {
-    if (currentUser?.role !== UserRole.ADMIN && currentUser?.role !== UserRole.VIEWER) return;
-    
+    if (currentUser?.role !== UserRole.ADMIN && currentUser?.role !== UserRole.VIEWER) {
+      throw new Error("Sin permiso para mover clientes de semana.");
+    }
     const targetWeek = appState.weeks.find(w => w.id === targetWeekId);
-    if (!targetWeek) return;
+    if (!targetWeek) throw new Error("La semana destino no existe.");
+
+    // Prevent mixing clients from different financieras into one week
+    for (const id of clientIds) {
+      const c = mergedClients.find(x => x.id === id);
+      if (c?.financieraId && targetWeek.financieraId && c.financieraId !== targetWeek.financieraId) {
+        throw new Error(`El cliente ${c.name} pertenece a otra financiera distinta a la semana destino.`);
+      }
+    }
 
     try {
       const ops: ((batch: ReturnType<typeof writeBatch>) => void)[] = [];
-      
       clientIds.forEach(id => {
+        const c = mergedClients.find(x => x.id === id);
         ops.push(batch => {
-          batch.update(doc(db, 'clients', id), { 
+          batch.update(doc(db, 'clients', id), cleanUndefined({ 
               weekId: targetWeekId,
-              registeredAt: targetWeek.startDate + 1000 // Add 1 second to ensure it falls within the week
-          });
-        });
-      });
-      
-      // Query Firestore directly in chunks of 30 so visits outside the in-memory cap aren't orphaned
-      const visitRefsToMove = new Map<string, ReturnType<typeof doc>>();
-      for (let i = 0; i < clientIds.length; i += 30) {
-        const chunk = clientIds.slice(i, i + 30);
-        const snap = await getDocs(query(collection(db, 'visits'), where('clientId', 'in', chunk)));
-        snap.docs.forEach(d => visitRefsToMove.set(d.id, d.ref));
-      }
-      visitRefsToMove.forEach(ref => {
-        ops.push(batch => {
-          batch.update(ref, { weekId: targetWeekId });
+              movedFromWeekId: c?.weekId || undefined
+          }));
         });
       });
 
@@ -1538,7 +1794,7 @@ const App: React.FC = () => {
         let changed = false;
         clientIds.forEach(id => {
           if (next[id]) {
-            next[id] = { ...next[id], weekId: targetWeekId, registeredAt: targetWeek.startDate + 1000 };
+            next[id] = { ...next[id], weekId: targetWeekId, movedFromWeekId: next[id].weekId };
             changed = true;
           }
         });
@@ -1547,51 +1803,93 @@ const App: React.FC = () => {
     } catch (error) {
       console.error("Error moving clients to week:", error);
       alert("Hubo un error al mover los clientes.");
+      throw error;
     }
   };
 
   const moveClientsToFinanciera = async (clientIds: string[], targetFinancieraId: string) => {
-    if (currentUser?.role !== UserRole.ADMIN) return;
-    
+    if (currentUser?.role !== UserRole.ADMIN) {
+      throw new Error("Solo el administrador puede cambiar financiera.");
+    }
+    const targetActiveWeek = appState.weeks
+      .filter(w => w.isActive && w.financieraId === targetFinancieraId)
+      .sort((a, b) => b.startDate - a.startDate)[0];
     try {
-      const ops = clientIds.map(id => (batch: ReturnType<typeof writeBatch>) => {
-        batch.update(doc(db, 'clients', id), { financieraId: targetFinancieraId });
+      const ops: ((batch: ReturnType<typeof writeBatch>) => void)[] = [];
+      clientIds.forEach(id => {
+        const payload: Record<string, any> = { financieraId: targetFinancieraId };
+        if (targetActiveWeek) payload.weekId = targetActiveWeek.id;
+        ops.push(batch => batch.update(doc(db, 'clients', id), payload));
+      });
+      const visitRefsToMove = new Map<string, ReturnType<typeof doc>>();
+      for (let i = 0; i < clientIds.length; i += 30) {
+        const chunk = clientIds.slice(i, i + 30);
+        const snap = await getDocs(query(collection(db, 'visits'), where('clientId', 'in', chunk)));
+        snap.docs.forEach(d => visitRefsToMove.set(d.id, d.ref));
+      }
+      visitRefsToMove.forEach(ref => {
+        ops.push(batch => batch.update(ref, { financieraId: targetFinancieraId }));
       });
       await commitBatchOperations(ops);
+      setFetchedClients(prev => {
+        const next = { ...prev };
+        let changed = false;
+        clientIds.forEach(id => {
+          if (next[id]) {
+            next[id] = {
+              ...next[id],
+              financieraId: targetFinancieraId,
+              ...(targetActiveWeek ? { weekId: targetActiveWeek.id } : {})
+            };
+            changed = true;
+          }
+        });
+        return changed ? next : prev;
+      });
     } catch (error) {
       console.error("Error moving clients to financiera:", error);
       alert("Hubo un error al mover los clientes de financiera.");
+      throw error;
     }
   };
 
   const moveClientsToSupervisor = async (clientIds: string[], targetSupervisorId: string) => {
-    if (currentUser?.role !== UserRole.ADMIN && currentUser?.role !== UserRole.VIEWER) return;
-
+    if (currentUser?.role !== UserRole.ADMIN && currentUser?.role !== UserRole.VIEWER) {
+      throw new Error("Sin permiso para reasignar supervisora.");
+    }
     const targetSupervisor = appState.supervisors.find(s => s.id === targetSupervisorId);
-    if (!targetSupervisor) return;
+    if (!targetSupervisor) throw new Error("La supervisora destino no existe.");
+    const targetFinId = targetSupervisor.financieraId;
+    const targetActiveWeek = targetFinId
+      ? appState.weeks.filter(w => w.isActive && w.financieraId === targetFinId).sort((a, b) => b.startDate - a.startDate)[0]
+      : undefined;
 
     try {
       const ops: ((batch: ReturnType<typeof writeBatch>) => void)[] = [];
       clientIds.forEach(id => {
         const client = mergedClients.find(c => c.id === id);
+        const changingFinanciera = Boolean(targetFinId && client?.financieraId && client.financieraId !== targetFinId);
         const updateData: Record<string, any> = {
           supervisorId: targetSupervisorId,
+          ...(client?.supervisorId && client.supervisorId !== targetSupervisorId ? { previousSupervisorId: client.supervisorId } : {})
         };
-        // Preserve original registering supervisor if not already recorded
         if (client && !client.registeredBySupervisorId) {
           updateData.registeredBySupervisorId = client.supervisorId;
         }
-        // If target supervisor has a financiera, update the client's financiera so the supervisor can query it
-        if (targetSupervisor.financieraId) {
-          updateData.financieraId = targetSupervisor.financieraId;
+        if (targetFinId) {
+          updateData.financieraId = targetFinId;
+          // Ensure client weekId belongs to destination financiera so the new supervisor sees the client immediately
+          if (changingFinanciera && targetActiveWeek) {
+            updateData.weekId = targetActiveWeek.id;
+            updateData.movedFromWeekId = client?.weekId || undefined;
+          }
         }
-        ops.push(batch => batch.update(doc(db, 'clients', id), updateData));
+        ops.push(batch => batch.update(doc(db, 'clients', id), cleanUndefined(updateData)));
       });
 
-      // Query Firestore directly in chunks of 30 so visits outside the in-memory cap are also reassigned
       const visitUpdatePayload: Record<string, any> = { supervisorId: targetSupervisorId };
-      if (targetSupervisor.financieraId) {
-        visitUpdatePayload.financieraId = targetSupervisor.financieraId;
+      if (targetFinId) {
+        visitUpdatePayload.financieraId = targetFinId;
       }
       const visitRefsToMove = new Map<string, ReturnType<typeof doc>>();
       for (let i = 0; i < clientIds.length; i += 30) {
@@ -1609,10 +1907,13 @@ const App: React.FC = () => {
         let changed = false;
         clientIds.forEach(id => {
           if (next[id]) {
+            const changingFin = Boolean(targetFinId && next[id].financieraId && next[id].financieraId !== targetFinId);
             next[id] = {
               ...next[id],
               supervisorId: targetSupervisorId,
-              ...(targetSupervisor.financieraId ? { financieraId: targetSupervisor.financieraId } : {})
+              registeredBySupervisorId: next[id].registeredBySupervisorId || next[id].supervisorId,
+              ...(targetFinId ? { financieraId: targetFinId } : {}),
+              ...(changingFin && targetActiveWeek ? { weekId: targetActiveWeek.id, movedFromWeekId: next[id].weekId } : {})
             };
             changed = true;
           }
@@ -1622,6 +1923,7 @@ const App: React.FC = () => {
     } catch (error) {
       console.error("Error moving clients to supervisor:", error);
       alert("Hubo un error al reasignar la supervisora.");
+      throw error;
     }
   };
 
@@ -1652,6 +1954,13 @@ const App: React.FC = () => {
       if (s.financieraId) supFinMap.set(s.id, s.financieraId);
     }
 
+    const scopedFinSet = new Set<string>(assignedFinIds);
+    if (hasAssignedSups) {
+      appState.supervisors.forEach(s => {
+        if (assignedSupSet.has(s.id) && s.financieraId) scopedFinSet.add(s.financieraId);
+      });
+    }
+
     return {
       ...baseState,
       financieras: appState.financieras.filter(f => {
@@ -1672,8 +1981,8 @@ const App: React.FC = () => {
         if (hasAssignedSups) return assignedSupSet.has(v.supervisorId);
         return assignedFinSet.has(v.financieraId || supFinMap.get(v.supervisorId) || '');
       }),
-      qrBatches: appState.qrBatches.filter(b => assignedFinSet.has(b.financieraId || '')),
-      weeks: appState.weeks.filter(w => assignedFinSet.has(w.financieraId || ''))
+      qrBatches: appState.qrBatches.filter(b => scopedFinSet.has(b.financieraId || '')),
+      weeks: appState.weeks.filter(w => scopedFinSet.has(w.financieraId || ''))
     };
   }, [appState, mergedClients, currentUser]);
 
@@ -1698,7 +2007,7 @@ const App: React.FC = () => {
 
   const userActiveWeek = currentUser?.role === UserRole.SUPERVISOR 
     ? appState.weeks.find(w => w.isActive && w.financieraId === ((currentUser.data as Supervisor).financieraId || ''))
-    : appState.weeks.find(w => w.isActive);
+    : dashboardData.weeks.find(w => w.isActive);
 
   if (loading) return (
     <div className="h-screen flex flex-col items-center justify-center bg-white p-6 text-center">

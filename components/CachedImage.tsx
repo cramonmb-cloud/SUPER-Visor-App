@@ -10,8 +10,13 @@ interface CachedImageProps extends React.ImgHTMLAttributes<HTMLImageElement> {
 }
 
 const IMAGE_CACHE_NAME = 'visor-image-cache-v1';
+const IMAGE_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const MAX_CACHED_IMAGES = 250;
+const CORS_RETRY_COOLDOWN_MS = 60 * 1000; // 60s temporary backoff (never permanently poisons session on brief offline)
+
 let sharedCachePromise: Promise<Cache | null> | null = null;
-const corsBlockedOrigins = new Set<string>();
+const transientBlockedOrigins = new Map<string, number>();
+let writesSincePrune = 0;
 
 const getSharedCache = (): Promise<Cache | null> => {
   if (typeof caches === 'undefined') return Promise.resolve(null);
@@ -19,6 +24,17 @@ const getSharedCache = (): Promise<Cache | null> => {
     sharedCachePromise = caches.open(IMAGE_CACHE_NAME).catch(() => null);
   }
   return sharedCachePromise;
+};
+
+const pruneImageCache = async (cache: Cache) => {
+  try {
+    const keys = await cache.keys();
+    if (keys.length <= MAX_CACHED_IMAGES) return;
+    const toDelete = keys.slice(0, keys.length - MAX_CACHED_IMAGES);
+    await Promise.all(toDelete.map(req => cache.delete(req)));
+  } catch {
+    // Ignore cache pruning errors
+  }
 };
 
 const getOriginKey = (url: string): string => {
@@ -29,12 +45,26 @@ const getOriginKey = (url: string): string => {
   }
 };
 
+const isOriginBackedOff = (originKey: string): boolean => {
+  if (!originKey) return false;
+  const until = transientBlockedOrigins.get(originKey);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    transientBlockedOrigins.delete(originKey);
+    return false;
+  }
+  return true;
+};
+
 export const CachedImage: React.FC<CachedImageProps> = ({ src, className, imgClassName, fallback, preserveAspect = false, ...props }) => {
   const [imgSrc, setImgSrc] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
+  const retriedDirectRef = React.useRef(false);
 
   useEffect(() => {
+    retriedDirectRef.current = false;
+
     if (!src) {
       setImgSrc(null);
       setLoading(false);
@@ -66,11 +96,17 @@ export const CachedImage: React.FC<CachedImageProps> = ({ src, className, imgCla
         try {
           const cachedResponse = await cache.match(src);
           if (cachedResponse && isMounted) {
-            const blob = await cachedResponse.blob();
-            createdObjectUrl = URL.createObjectURL(blob);
-            setImgSrc(createdObjectUrl);
-            setLoading(false);
-            return;
+            const cachedAt = Number(cachedResponse.headers.get('X-Cached-At') || 0);
+            const isExpired = cachedAt > 0 && (Date.now() - cachedAt) > IMAGE_CACHE_TTL_MS;
+            if (!isExpired) {
+              const blob = await cachedResponse.blob();
+              if (!isMounted) return;
+              createdObjectUrl = URL.createObjectURL(blob);
+              setImgSrc(createdObjectUrl);
+              setLoading(false);
+              return;
+            }
+            cache.delete(src).catch(() => {});
           }
         } catch {
           // Ignore Cache API read errors and fall through
@@ -78,31 +114,46 @@ export const CachedImage: React.FC<CachedImageProps> = ({ src, className, imgCla
       }
 
       const originKey = getOriginKey(src);
-      if (!cache || (originKey && corsBlockedOrigins.has(originKey))) {
+      if (!cache || isOriginBackedOff(originKey)) {
         if (isMounted) setImgSrc(src);
         return;
       }
 
-      // Single network fetch: cache response and render from Blob URL to avoid double download
+      // Single network fetch: cache response with minimal clean headers and render from Blob URL
       try {
         const response = await fetch(src, { signal: controller.signal });
         if (!response.ok) {
-          if (isMounted) setImgSrc(src);
+          if (isMounted) {
+            setError(true);
+            setLoading(false);
+          }
           return;
         }
         const blob = await response.blob();
-        // Store asynchronously without blocking display
-        cache.put(src, new Response(blob, { headers: response.headers })).catch(() => {});
-        if (isMounted) {
-          createdObjectUrl = URL.createObjectURL(blob);
-          setImgSrc(createdObjectUrl);
-          setLoading(false);
-        }
+        if (!isMounted) return;
+
+        const cleanHeaders = new Headers({
+          'Content-Type': blob.type || response.headers.get('content-type') || 'image/jpeg',
+          'X-Cached-At': String(Date.now())
+        });
+        cache.put(src, new Response(blob, { headers: cleanHeaders })).then(() => {
+          writesSincePrune++;
+          if (writesSincePrune >= 25) {
+            writesSincePrune = 0;
+            pruneImageCache(cache);
+          }
+        }).catch(() => {});
+
+        createdObjectUrl = URL.createObjectURL(blob);
+        setImgSrc(createdObjectUrl);
+        setLoading(false);
       } catch (err: any) {
-        if (err?.name === 'AbortError') return;
-        // Mark origin as CORS-blocked for this session so future images load directly
-        if (originKey) corsBlockedOrigins.add(originKey);
-        if (isMounted) setImgSrc(src);
+        if (err?.name === 'AbortError' || !isMounted) return;
+        // Only apply temporary backoff when device is online (never poison cache on brief offline tunnel)
+        if (originKey && (typeof navigator === 'undefined' || navigator.onLine)) {
+          transientBlockedOrigins.set(originKey, Date.now() + CORS_RETRY_COOLDOWN_MS);
+        }
+        setImgSrc(src);
       }
     }
 
@@ -116,6 +167,18 @@ export const CachedImage: React.FC<CachedImageProps> = ({ src, className, imgCla
       }
     };
   }, [src]);
+
+  const handleImgError = () => {
+    // If a cached blob URL was corrupted, delete cache entry and retry direct URL once
+    if (imgSrc && imgSrc.startsWith('blob:') && src && !src.startsWith('blob:') && !retriedDirectRef.current) {
+      retriedDirectRef.current = true;
+      getSharedCache().then(c => c?.delete(src).catch(() => {}));
+      setImgSrc(src);
+      return;
+    }
+    setError(true);
+    setLoading(false);
+  };
 
   if (!src) {
     return (
@@ -151,10 +214,7 @@ export const CachedImage: React.FC<CachedImageProps> = ({ src, className, imgCla
             className={resolvedImgClass}
             referrerPolicy="no-referrer"
             onLoad={() => setLoading(false)}
-            onError={() => {
-              setError(true);
-              setLoading(false);
-            }}
+            onError={handleImgError}
           />
         ) : null}
       </div>
@@ -182,10 +242,7 @@ export const CachedImage: React.FC<CachedImageProps> = ({ src, className, imgCla
           className={`w-full h-full object-cover transition-opacity duration-300 ${loading ? 'opacity-0' : 'opacity-100'} ${imgClassName || ''}`}
           referrerPolicy="no-referrer"
           onLoad={() => setLoading(false)}
-          onError={() => {
-            setError(true);
-            setLoading(false);
-          }}
+          onError={handleImgError}
         />
       ) : null}
     </div>

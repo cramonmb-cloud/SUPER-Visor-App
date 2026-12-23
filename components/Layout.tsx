@@ -16,7 +16,7 @@ interface LayoutProps {
 
 export const Layout: React.FC<LayoutProps> = ({ children, userRole, userName, appName = "SUPER VisorApp", onLogout, onRefresh, assignedFinancieraNames, appLogo }) => {
   return (
-    <div className="flex flex-col h-screen bg-slate-100">
+    <div className="flex flex-col h-full bg-slate-100">
       <header className="bg-white shadow-sm z-10 flex-none relative">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
           <div className="flex justify-between h-16 items-center">
@@ -43,7 +43,7 @@ export const Layout: React.FC<LayoutProps> = ({ children, userRole, userName, ap
                   </span>
                 </div>
               )}
-              <div className="hidden xs:block">
+              <div className="hidden sm:block">
                 <h1 className="text-sm font-black text-slate-900 leading-none tracking-tight uppercase">{appName}</h1>
                 <p className="text-[9px] font-bold text-slate-400 uppercase tracking-widest">{userRole}</p>
               </div>
@@ -52,7 +52,10 @@ export const Layout: React.FC<LayoutProps> = ({ children, userRole, userName, ap
             {/* Saludo Usuario y Logout - SIEMPRE VISIBLE */}
             <div className="flex items-center gap-3">
               <div className="flex flex-col items-end">
-                <span className="text-[9px] font-bold text-slate-400 uppercase tracking-widest leading-none mb-0.5">
+                <span
+                  title={assignedFinancieraNames || undefined}
+                  className="text-[9px] font-bold text-slate-400 uppercase tracking-widest leading-none mb-0.5 max-w-[160px] truncate"
+                >
                   {assignedFinancieraNames ? `Financiera: ${assignedFinancieraNames}` : 'Hola,'}
                 </span>
                 <span className="text-sm sm:text-base font-black text-slate-800 uppercase leading-none max-w-[140px] truncate text-right">

@@ -236,19 +236,31 @@ async function startServer() {
   } else {
     const distPath = path.join(process.cwd(), "dist");
     
-    // Serve static assets with long-term caching to reduce Cloud Run egress
+    // Serve hashed static assets with long-term caching to reduce Cloud Run egress
     app.use("/assets", express.static(path.join(distPath, "assets"), {
       maxAge: "1y",
       immutable: true,
     }));
 
-    // Serve other static files with shorter caching
+    // Serve other static files (except index.html) with shorter caching
     app.use(express.static(distPath, {
       maxAge: "1h",
+      index: false,
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith("index.html") || filePath.endsWith("sw.js")) {
+          res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+        }
+      },
     }));
 
+    // Return 404 JSON for unknown API routes instead of SPA HTML
+    app.use("/api", (_req, res) => {
+      res.status(404).json({ error: "API endpoint not found" });
+    });
+
     // SPA fallback - Express 5 uses *all
-    app.get("*all", (req, res) => {
+    app.get("*all", (_req, res) => {
+      res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
       res.sendFile(path.join(distPath, "index.html"));
     });
   }

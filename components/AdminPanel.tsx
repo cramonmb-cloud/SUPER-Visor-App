@@ -5,6 +5,7 @@ import { Users, User, QrCode, MapPin, Plus, RefreshCw, Trash2, Printer, FileText
 import { CachedImage } from './CachedImage';
 import { storage } from '../services/firebase';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
+import { deleteField } from 'firebase/firestore';
 import { removeAccents, normalizePersonName, buildWeeksIndex, getClientLoanCycle, getClientLoanCycleIndexed, getWeekEnd, ClientLoanCycle, WEEKDAY_NAMES, CYCLE_DAY_OPTIONS } from '../constants';
 import { VERSION } from '../version';
 import {
@@ -69,7 +70,7 @@ interface AdminPanelProps {
   viewerCanManageWeeks?: boolean;
   onAddSupervisor: (name: string, pin: string, canEditClients: boolean, canArchiveClients: boolean, canEditPhotos: boolean, financieraId: string, birthDay?: number, birthMonth?: number) => void;
   onUpdateSupervisor: (id: string, name: string, pin: string, canEditClients: boolean, canArchiveClients: boolean, canEditPhotos: boolean, financieraId: string, birthDay?: number, birthMonth?: number) => void;
-  onGenerateQR: (count: number, prefix: string, financieraId: string) => void;
+  onGenerateQR: (count: number, prefix: string, financieraId: string, startSequence?: string) => void | Promise<void>;
   onDeleteSupervisor: (id: string) => void;
   onUpdateSettings: (prefix: string, nextSeq: string, appName: string, rules?: RegistrationRules, verName?: string, verColor?: string, logoUrl?: string, designVersion?: 'v1' | 'v2', logoGifUrl?: string, footerLogoUrl?: string, footerInfoHtml?: string, birthdayPetUrl?: string, birthdayDurationSeconds?: number, avalRouteBgUrl?: string, supervisorSessionTimeoutMinutes?: number) => void;
   onUpdateClient: (clientId: string, data: Partial<Client>) => void;
@@ -84,14 +85,14 @@ interface AdminPanelProps {
   onDeleteFinanciera: (id: string) => void;
   onDeleteQRBatch: (batchId: string) => void;
   onBatchUpdateSupervisors: (ids: string[], data: Partial<Supervisor>) => void;
-  onMoveClientsToWeek: (clientIds: string[], targetWeekId: string) => void;
-  onMoveClientsToFinanciera: (clientIds: string[], targetFinancieraId: string) => void;
+  onMoveClientsToWeek: (clientIds: string[], targetWeekId: string) => void | Promise<void>;
+  onMoveClientsToFinanciera: (clientIds: string[], targetFinancieraId: string) => void | Promise<void>;
   onMoveClientsToSupervisor?: (clientIds: string[], targetSupervisorId: string) => void | Promise<void>;
   fullSupervisorsList: Supervisor[];
-  onCreateWeek: (financieraId: string) => void;
-  onCloseWeek: (financieraId: string) => void;
-  onReopenWeek: (weekId: string, financieraId: string) => void;
-  onAddManualWeek: (name: string, startDateTs: number, financieraId: string) => void;
+  onCreateWeek: (financieraId: string) => void | Promise<void>;
+  onCloseWeek: (financieraId: string) => void | Promise<void>;
+  onReopenWeek: (weekId: string, financieraId: string) => void | Promise<void>;
+  onAddManualWeek: (name: string, startDateTs: number, financieraId: string) => void | Promise<void>;
   onDeleteWeek: (weekId: string) => void;
   onMigrateWeeksToLaFortuna: () => void;
   onAddApiKey: (name: string, permissions: ApiPermission[], assignedFinancieraIds: string[]) => void;
@@ -112,18 +113,7 @@ const BANNER_COLORS = [
 ];
 
 export const AdminPanel: React.FC<AdminPanelProps> = (props) => {
-  // Wrapper fixes React Rules of Hooks violation (no early return before hooks)
-  if (props.data.settings?.adminDesignVersion === 'v2') {
-    return (
-      <Suspense fallback={
-        <div className="p-12 flex items-center justify-center">
-          <Loader2 className="w-8 h-8 text-indigo-600 animate-spin" />
-        </div>
-      }>
-        <AdminPanelV2 {...props} />
-      </Suspense>
-    );
-  }
+  // Always render V1 until AdminPanelV2 reaches feature and RBAC parity
   return <AdminPanelV1 {...props} />;
 };
 
@@ -158,7 +148,8 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
   const [footerInfoHtml, setFooterInfoHtml] = useState(data.settings?.footerInfoHtml || '');
   const [birthdayPetUrl, setBirthdayPetUrl] = useState(data.settings?.birthdayPetUrl || '');
   const [birthdayDurationSeconds, setBirthdayDurationSeconds] = useState<number>(data.settings?.birthdayDurationSeconds ?? 5);
-  const [supervisorSessionTimeoutMinutes, setSupervisorSessionTimeoutMinutes] = useState<number>(data.settings?.supervisorSessionTimeoutMinutes ?? 60);
+  const [supervisorSessionTimeoutMinutes, setSupervisorSessionTimeoutMinutes] = useState<string>(String(data.settings?.supervisorSessionTimeoutMinutes ?? 60));
+  const isSettingsDirtyRef = React.useRef(false);
   const [avalRouteBgUrl, setAvalRouteBgUrl] = useState(data.settings?.avalRouteBgUrl !== undefined ? data.settings.avalRouteBgUrl : '/route-map-visit.png');
   const [designVersion, setDesignVersion] = useState<'v1' | 'v2'>(data.settings?.adminDesignVersion || 'v1');
   const [reqFacade, setReqFacade] = useState(data.settings?.registrationRules?.requireFacade ?? true);
@@ -206,11 +197,16 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
   const [ruleGuarantors, setRuleGuarantors] = useState('1');
   const [editingFin, setEditingFin] = useState<Financiera | null>(null);
 
-  // QR States
+  // QR States (per-financiera tabs & independent sequence)
+  const [selectedQrFinId, setSelectedQrFinId] = useState<string>('');
   const [tempPrefix, setTempPrefix] = useState(data.settings?.qrPrefix || 'TP');
-  const [qrCount, setQrCount] = useState<number>(10);
+  const [qrStartSeq, setQrStartSeq] = useState<string>('');
+  const [qrCount, setQrCount] = useState<number>(100);
   const [qrFinId, setQrFinId] = useState('');
   const [exportUnusedOnly, setExportUnusedOnly] = useState(false);
+  const [expandedBatchShowAll, setExpandedBatchShowAll] = useState<Record<string, boolean>>({});
+  const [isGeneratingQR, setIsGeneratingQR] = useState(false);
+  const lastPopulatedQrFinRef = React.useRef<string>('');
 
   // Week Forms
   const [selectedFinancieraForWeeks, setSelectedFinancieraForWeeks] = useState<string>('');
@@ -222,7 +218,7 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
   const [editClientName, setEditClientName] = useState('');
   const [editClientAddress, setEditClientAddress] = useState('');
   const [editClientPhone, setEditClientPhone] = useState('');
-  const [editClientCredit, setEditClientCredit] = useState(0);
+  const [editClientCredit, setEditClientCredit] = useState<string>('');
   const [editClientSupervisorId, setEditClientSupervisorId] = useState('');
   const [editClientAvalName, setEditClientAvalName] = useState('');
   const [editClientAvalAddress, setEditClientAvalAddress] = useState('');
@@ -274,10 +270,14 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
     return map;
   }, [data.visits]);
 
-  const clientIdsSet = useMemo(() => {
+  const { clientIdsSet, clientsById } = useMemo(() => {
     const set = new Set<string>();
-    for (const c of data.clients) set.add(c.id);
-    return set;
+    const map = new Map<string, Client>();
+    for (const c of data.clients) {
+      set.add(c.id);
+      map.set(c.id, c);
+    }
+    return { clientIdsSet: set, clientsById: map };
   }, [data.clients]);
 
   const { clientsByNormName, avalPhotosByNormName } = useMemo(() => {
@@ -350,6 +350,10 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
   }, [data.clients, financierasById]);
 
   const handleMergeAllDuplicates = async () => {
+    if (!isSuperAdmin) {
+      alert("Solo el administrador principal puede unificar duplicados.");
+      return;
+    }
     if (duplicateClientGroups.length === 0) return;
     
     const authCode = prompt("Ingresa el código de autorización para unificar TODOS los duplicados:");
@@ -785,10 +789,14 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
           } else {
             if (filterWeekId !== 'ALL') setFilterWeekId('ALL');
             if (filterClientActivity !== 'ALL') setFilterClientActivity('ALL');
-            setGlobalSearchStatus(`${found.length} coincidencia(s) encontrada(s) en el servidor (mostrando todas las semanas).`);
+            if (filterFinancieraId !== 'ALL') setFilterFinancieraId('ALL');
+            if (filterSupervisorId !== 'ALL') setFilterSupervisorId('ALL');
+            if (activeCompletionFilters.length > 0) setActiveCompletionFilters([]);
+            setGlobalSearchStatus(`${found.length} coincidencia(s) encontrada(s) en el servidor (filtros limpiados).`);
           }
         })
         .catch(() => {
+          autoSearchedAdminTermRef.current = '';
           setGlobalSearchStatus('Error al consultar el servidor.');
         })
         .finally(() => {
@@ -797,7 +805,7 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
     }, 300);
 
     return () => clearTimeout(timer);
-  }, [activeTab, debouncedClientSearch, filteredClients.length, isSearchingGlobal, onSearchClientsByName, filterWeekId, filterClientActivity]);
+  }, [activeTab, debouncedClientSearch, filteredClients.length, isSearchingGlobal, onSearchClientsByName, filterWeekId, filterClientActivity, filterFinancieraId, filterSupervisorId, activeCompletionFilters.length]);
   const paginatedClients = useMemo(() => filteredClients.slice(
       (clientsPage - 1) * clientsPerPage,
       clientsPage * clientsPerPage
@@ -840,9 +848,144 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
 
   const sortedBatches = useMemo(() => [...data.qrBatches].sort((a, b) => b.createdAt - a.createdAt), [data.qrBatches]);
 
+  // Helper to inspect the highest generated QR number within a list of batches
+  const parseQrCodeParts = (code: string): { prefix: string; num: number; pad: number } | null => {
+    const m = String(code || '').trim().toUpperCase().match(/^([A-Z_-]*?)(\d+)$/);
+    if (!m) return null;
+    const num = parseInt(m[2], 10);
+    if (!Number.isSafeInteger(num)) return null;
+    return { prefix: m[1], num, pad: m[2].length };
+  };
+
+  const qrStatsByFinanciera = useMemo(() => {
+    const map = new Map<string, {
+      batches: QRCodeBatch[];
+      totalCodes: number;
+      lastCode: string | null;
+      lastPrefix: string;
+      lastNum: number;
+      lastPad: number;
+      maxHistoricalCode: string | null;
+      maxHistoricalNum: number;
+      nextSeq: string;
+    }>();
+
+    const getBucket = (key: string) => {
+      let b = map.get(key);
+      if (!b) {
+        b = { batches: [], totalCodes: 0, lastCode: null, lastPrefix: '', lastNum: -1, lastPad: 0, maxHistoricalCode: null, maxHistoricalNum: -1, nextSeq: '' };
+        map.set(key, b);
+      }
+      return b;
+    };
+
+    // sortedBatches is ordered newest-first (b.createdAt - a.createdAt)
+    for (const batch of sortedBatches) {
+      const key = batch.financieraId || '__NONE__';
+      const bucket = getBucket(key);
+      bucket.batches.push(batch);
+      const codes = Array.isArray(batch.codes) ? batch.codes : [];
+      bucket.totalCodes += codes.length;
+
+      // Track the last code of the MOST RECENT batch (avoid jumping due to old outlier batches like FT264500)
+      let batchMaxNum = -1;
+      let batchMaxPrefix = '';
+      let batchMaxPad = 0;
+      let batchMaxCode: string | null = null;
+      for (const raw of codes) {
+        const parsed = parseQrCodeParts(raw);
+        if (!parsed) continue;
+        const formatted = `${parsed.prefix}${String(parsed.num).padStart(parsed.pad, '0')}`;
+        if (parsed.num > batchMaxNum) {
+          batchMaxNum = parsed.num;
+          batchMaxPrefix = parsed.prefix;
+          batchMaxPad = parsed.pad;
+          batchMaxCode = formatted;
+        }
+        if (parsed.num > bucket.maxHistoricalNum) {
+          bucket.maxHistoricalNum = parsed.num;
+          bucket.maxHistoricalCode = formatted;
+        }
+      }
+      if (bucket.lastCode === null && batchMaxCode !== null) {
+        bucket.lastCode = batchMaxCode;
+        bucket.lastNum = batchMaxNum;
+        bucket.lastPrefix = batchMaxPrefix;
+        bucket.lastPad = batchMaxPad;
+      }
+    }
+
+    // Use saved per-financiera sequence if set; otherwise continue directly after the MOST RECENT batch
+    for (const fin of data.financieras) {
+      const bucket = getBucket(fin.id);
+      const storedPrefix = fin.qrPrefix?.trim().toUpperCase() || '';
+      const storedNext = fin.qrNextSequence?.trim() || '';
+      if (!bucket.lastPrefix && storedPrefix) {
+        bucket.lastPrefix = storedPrefix;
+      }
+      if (storedNext && /^\d+$/.test(storedNext) && (!storedPrefix || !bucket.lastPrefix || storedPrefix === bucket.lastPrefix)) {
+        bucket.nextSeq = storedNext;
+      } else if (bucket.lastNum >= 0) {
+        bucket.nextSeq = String(bucket.lastNum + 1).padStart(bucket.lastPad, '0');
+      } else {
+        bucket.nextSeq = data.settings?.nextSequence || '0001';
+      }
+    }
+
+    return map;
+  }, [sortedBatches, data.financieras, data.settings?.nextSequence]);
+
+  const unassignedBatchesCount = qrStatsByFinanciera.get('__NONE__')?.batches.length || 0;
+
+  // Auto-select first financiera when entering LOTES QR tab
   useEffect(() => {
-    if (data.settings) {
+    if (activeTab !== 'qrs') return;
+    if (selectedQrFinId && (selectedQrFinId === '__NONE__' || financierasById.has(selectedQrFinId))) return;
+    if (data.financieras.length > 0) {
+      const firstId = data.financieras[0].id;
+      setSelectedQrFinId(firstId);
+      setQrFinId(firstId);
+    } else if (unassignedBatchesCount > 0) {
+      setSelectedQrFinId('__NONE__');
+    }
+  }, [activeTab, selectedQrFinId, data.financieras, financierasById, unassignedBatchesCount]);
+
+  // Auto-populate prefix & next start sequence when switching financiera tab or when its batch stats first arrive
+  useEffect(() => {
+    if (!selectedQrFinId || selectedQrFinId === '__NONE__') return;
+    const fin = financierasById.get(selectedQrFinId);
+    const stats = qrStatsByFinanciera.get(selectedQrFinId);
+    const key = `${selectedQrFinId}:${stats?.lastCode || ''}:${fin?.qrNextSequence || ''}`;
+    if (lastPopulatedQrFinRef.current === key) return;
+    lastPopulatedQrFinRef.current = key;
+    setQrFinId(selectedQrFinId);
+    setTempPrefix(stats?.lastPrefix || fin?.qrPrefix || data.settings?.qrPrefix || 'QR');
+    setQrStartSeq(stats?.nextSeq || fin?.qrNextSequence || data.settings?.nextSequence || '0001');
+  }, [selectedQrFinId, financierasById, qrStatsByFinanciera, data.settings?.qrPrefix, data.settings?.nextSequence]);
+
+  const activeQrStats = selectedQrFinId ? qrStatsByFinanciera.get(selectedQrFinId) : undefined;
+  const activeQrBatches = activeQrStats?.batches || [];
+  const qrPreviewRange = useMemo(() => {
+    const pfx = tempPrefix.trim().toUpperCase();
+    const seq = qrStartSeq.trim();
+    const cnt = Math.floor(Number(qrCount));
+    if (!pfx || !/^\d+$/.test(seq) || !Number.isInteger(cnt) || cnt < 1) return null;
+    const startNum = parseInt(seq, 10);
+    const pad = seq.length;
+    const endNum = startNum + cnt - 1;
+    const nextNum = startNum + cnt;
+    return {
+      first: `${pfx}${String(startNum).padStart(pad, '0')}`,
+      last: `${pfx}${String(endNum).padStart(pad, '0')}`,
+      next: `${pfx}${String(nextNum).padStart(pad, '0')}`,
+      count: cnt
+    };
+  }, [tempPrefix, qrStartSeq, qrCount]);
+
+  useEffect(() => {
+    if (data.settings && !isSettingsDirtyRef.current) {
         setPrefix(data.settings.qrPrefix);
+        setTempPrefix(data.settings.qrPrefix || 'TP');
         setSequence(data.settings.nextSequence);
         setAppName(data.settings.appName || 'SUPER VisorApp');
         setLogoUrl(data.settings.logoUrl || '');
@@ -854,17 +997,32 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
         setFooterInfoHtml(data.settings.footerInfoHtml || '');
         setBirthdayPetUrl(data.settings.birthdayPetUrl || '');
         setBirthdayDurationSeconds(data.settings.birthdayDurationSeconds ?? 5);
-        setSupervisorSessionTimeoutMinutes(data.settings.supervisorSessionTimeoutMinutes ?? 60);
+        setSupervisorSessionTimeoutMinutes(String(data.settings.supervisorSessionTimeoutMinutes ?? 60));
         setAvalRouteBgUrl(data.settings.avalRouteBgUrl !== undefined ? data.settings.avalRouteBgUrl : '/route-map-visit.png');
         setReqFacade(data.settings.registrationRules?.requireFacade ?? true);
         setMinGuarantees(data.settings.registrationRules?.minGuarantees ?? (data.settings.registrationRules?.requireGuarantee ? 1 : 0));
     }
   }, [data.settings]);
 
-  const handleSaveSettings = () => {
-    const safeSessionMinutes = Math.max(1, Math.min(1440, Math.round(supervisorSessionTimeoutMinutes || 60)));
-    onUpdateSettings(prefix, sequence, appName, { requireFacade: reqFacade, requireGuarantee: minGuarantees > 0, minGuarantees }, `v${VERSION}`, versionColor, logoUrl, designVersion, logoGifUrl, footerLogoUrl, footerInfoHtml, birthdayPetUrl, birthdayDurationSeconds, avalRouteBgUrl, safeSessionMinutes);
-    alert("Ajustes globales actualizados. La PWA se actualizará en unos instantes.");
+  const handleSaveSettings = async () => {
+    const cleanSeq = sequence.trim();
+    if (!/^\d+$/.test(cleanSeq)) {
+      alert("La siguiente secuencia QR debe contener solo dígitos numéricos.");
+      return;
+    }
+    const parsedTimeout = parseInt(supervisorSessionTimeoutMinutes, 10);
+    if (!Number.isFinite(parsedTimeout) || parsedTimeout < 1 || parsedTimeout > 1440) {
+      alert("El tiempo de sesión debe ser un número entre 1 y 1440 minutos.");
+      return;
+    }
+    const safeSessionMinutes = Math.round(parsedTimeout);
+    try {
+      await onUpdateSettings(prefix.trim().toUpperCase(), cleanSeq, appName, { requireFacade: reqFacade, requireGuarantee: minGuarantees > 0, minGuarantees }, `v${VERSION}`, versionColor, logoUrl, 'v1', logoGifUrl, footerLogoUrl, footerInfoHtml, birthdayPetUrl, birthdayDurationSeconds, avalRouteBgUrl, safeSessionMinutes);
+      isSettingsDirtyRef.current = false;
+      alert("Ajustes globales actualizados. La PWA se actualizará en unos instantes.");
+    } catch (e) {
+      alert("Error al guardar los ajustes: " + (e instanceof Error ? e.message : String(e)));
+    }
   };
 
   const handleExportJSON = () => {
@@ -913,7 +1071,7 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
       setEditClientName(client.name || '');
       setEditClientAddress(client.address || '');
       setEditClientPhone(client.cellphone || '');
-      setEditClientCredit(client.creditAmount || 0);
+      setEditClientCredit(client.creditAmount ? String(client.creditAmount) : '');
       setEditClientSupervisorId(client.supervisorId || '');
       setEditClientAvalName(client.avales?.[0]?.name || client.avalName || '');
       setEditClientAvalAddress(client.avales?.[0]?.address || client.avalAddress || '');
@@ -933,15 +1091,27 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
 
   const handleSaveClient = async () => {
       if (!selectedClientForDetails) return;
+      if (!editClientName.trim()) {
+          alert("El nombre del cliente no puede estar vacío.");
+          return;
+      }
+      const parsedCredit = Number(editClientCredit);
+      if (!Number.isFinite(parsedCredit) || parsedCredit <= 0) {
+          alert("El monto del crédito debe ser un número mayor a 0.");
+          return;
+      }
       try {
           const targetSup = fullSupervisorsList.find(s => s.id === editClientSupervisorId);
           const isChangingSup = !!editClientSupervisorId && editClientSupervisorId !== selectedClientForDetails.supervisorId;
+          const changingFinanciera = Boolean(isChangingSup && targetSup?.financieraId && targetSup.financieraId !== selectedClientForDetails.financieraId);
+          const targetActiveWeek = changingFinanciera
+              ? weeksIndex.latestActiveByFin.get(targetSup!.financieraId!)
+              : undefined;
 
           if (isChangingSup && onMoveClientsToSupervisor) {
               await onMoveClientsToSupervisor([selectedClientForDetails.id], editClientSupervisorId);
           }
 
-          // Include any pending guarantee descriptions
           let currentClientGuarantees = [...editClientGuarantees];
           if (newGuaranteeDesc.trim()) {
               const pending = normalizeGuarantees([newGuaranteeDesc.trim()]);
@@ -965,10 +1135,11 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
           const finalAvalGuarantees = normalizeGuarantees(currentAvalGuarantees);
 
           const updatedAvales = [...(selectedClientForDetails.avales || [])];
+          const trimmedAvalName = editClientAvalName.trim().toUpperCase();
           if (updatedAvales.length === 0) {
-              if (editClientAvalName.trim()) {
+              if (trimmedAvalName) {
                   const newAval: any = {
-                      name: editClientAvalName.trim().toUpperCase(),
+                      name: trimmedAvalName,
                       address: editClientAvalAddress.trim().toUpperCase(),
                       cellphone: editClientAvalPhone.trim(),
                       facadeUrl: selectedClientForDetails.avalFacadeUrl || '',
@@ -980,11 +1151,14 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
                   if (selectedClientForDetails.avalVisitTimestamp !== undefined) newAval.visitTimestamp = selectedClientForDetails.avalVisitTimestamp;
                   updatedAvales.push(newAval);
               }
+          } else if (!trimmedAvalName) {
+              // Remove cleared primary aval instead of leaving a ghost entry with visitTimestamp
+              updatedAvales.shift();
           } else {
               const existing = updatedAvales[0];
               const updatedFirstAval: any = {
                   ...existing,
-                  name: editClientAvalName.trim().toUpperCase(),
+                  name: trimmedAvalName,
                   address: editClientAvalAddress.trim().toUpperCase(),
                   cellphone: editClientAvalPhone.trim(),
                   guarantees: finalAvalGuarantees
@@ -994,20 +1168,29 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
               updatedAvales[0] = updatedFirstAval;
           }
 
-          const updatedFields: Partial<Client> = {
+          const legacyAval0 = updatedAvales[0];
+          const updatedFields: Record<string, any> = {
               name: editClientName.trim().toUpperCase(),
               address: editClientAddress.trim().toUpperCase(),
               cellphone: editClientPhone.trim(),
-              creditAmount: Number(editClientCredit) || 0,
-              avalName: editClientAvalName.trim().toUpperCase(),
-              avalAddress: editClientAvalAddress.trim().toUpperCase(),
-              avalCellphone: editClientAvalPhone.trim(),
+              creditAmount: parsedCredit,
+              avalName: legacyAval0?.name || '',
+              avalAddress: legacyAval0?.address || '',
+              avalCellphone: legacyAval0?.cellphone || '',
+              avalFacadeUrl: legacyAval0?.facadeUrl || '',
+              avalPhotoUrl: legacyAval0?.photoUrl || '',
+              ...(!trimmedAvalName && !legacyAval0 ? {
+                  avalLatitude: deleteField(),
+                  avalLongitude: deleteField(),
+                  avalVisitTimestamp: deleteField()
+              } : {}),
               avales: updatedAvales,
               guarantees: finalClientGuarantees,
               ...(isChangingSup ? {
                   supervisorId: editClientSupervisorId,
                   registeredBySupervisorId: selectedClientForDetails.registeredBySupervisorId || selectedClientForDetails.supervisorId,
-                  ...(targetSup?.financieraId ? { financieraId: targetSup.financieraId } : {})
+                  ...(targetSup?.financieraId ? { financieraId: targetSup.financieraId } : {}),
+                  ...(targetActiveWeek ? { weekId: targetActiveWeek.id } : {})
               } : {})
           };
 
@@ -1015,16 +1198,16 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
           
           const updatedClient: Client = {
               ...selectedClientForDetails,
-              ...updatedFields
+              ...updatedFields,
+              ...(!trimmedAvalName && !legacyAval0 ? { avalLatitude: undefined, avalLongitude: undefined, avalVisitTimestamp: undefined } : {})
           };
           setSelectedClientForDetails(updatedClient);
           setIsEditingClient(false);
           setNewGuaranteeDesc('');
           setNewAvalGuaranteeDesc('');
 
-          // Inform user about completeness
           const fin = data.financieras.find(f => f.id === updatedClient.financieraId);
-          const completion = checkClientCompleteness(updatedClient, fin);
+          const completion = checkClientCompleteness(updatedClient, fin, data.settings);
           if (completion.isComplete) {
               alert("¡Cliente actualizado correctamente! Su expediente ahora está 100% COMPLETO.");
           } else {
@@ -1032,22 +1215,26 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
           }
       } catch (error) {
           console.error("Error al guardar cliente:", error);
-          alert("Error al actualizar los datos del cliente.");
+          alert("Error al actualizar los datos del cliente: " + (error instanceof Error ? error.message : String(error)));
       }
   };
 
-  const handleRestoreClient = (client: Client, closeModal = false) => {
-    const targetWeek = (client.financieraId ? weeksIndex.latestActiveByFin.get(client.financieraId) : undefined) || weeksIndex.latestActiveGlobal;
+  const handleRestoreClient = async (client: Client, closeModal = false) => {
+    const targetWeek = client.financieraId ? weeksIndex.latestActiveByFin.get(client.financieraId) : undefined;
     const msg = targetWeek
       ? `¿Desarchivar a "${client.name}"?\n\nSe reactivará en la semana actual (${targetWeek.name}).`
-      : `¿Restaurar a "${client.name}"? Volverá a aparecer en la lista del supervisor.`;
+      : `¿Restaurar a "${client.name}"? (Su financiera no tiene semana activa abierta; volverá a aparecer en la lista del supervisor sin cambiar de financiera.)`;
     if (!confirm(msg)) return;
     const payload: Partial<Client> = {
       isArchived: false,
-      ...(targetWeek ? { weekId: targetWeek.id, registeredAt: Date.now() } : {})
+      ...(targetWeek ? { weekId: targetWeek.id, reactivatedAt: Date.now(), reactivatedWeekId: targetWeek.id } : {})
     };
-    onUpdateClient(client.id, payload);
-    if (closeModal) setSelectedClientForDetails(null);
+    try {
+      await onUpdateClient(client.id, payload);
+      if (closeModal) setSelectedClientForDetails(null);
+    } catch (e) {
+      alert("Error al restaurar cliente: " + (e instanceof Error ? e.message : String(e)));
+    }
   };
 
   const handleUnlinkClientFromGuarantor = async (clientId: string, avalName: string) => {
@@ -1058,32 +1245,50 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
       return;
     }
 
-    const updates: Partial<Client> = {};
-    const targetNameUpper = avalName.trim().toUpperCase();
+    const updates: Record<string, any> = {};
+    const targetNorm = normalizePersonName(avalName);
     let modified = false;
 
-    if (client.avalName && client.avalName.trim().toUpperCase() === targetNameUpper) {
-      updates.avalName = '';
-      updates.avalAddress = '';
-      updates.avalCellphone = '';
-      updates.avalFacadeUrl = '';
-      updates.avalPhotoUrl = '';
-      updates.avalLatitude = undefined;
-      updates.avalLongitude = undefined;
-      updates.avalVisitTimestamp = undefined;
-      modified = true;
-    }
-
-    if (client.avales && client.avales.length > 0) {
-      const updatedAvales = client.avales.filter(a => a.name && a.name.trim().toUpperCase() !== targetNameUpper);
-      if (updatedAvales.length !== client.avales.length) {
+    let nextAvales: Guarantor[] = Array.isArray(client.avales) ? [...client.avales] : [];
+    if (nextAvales.length > 0) {
+      const updatedAvales = nextAvales.filter(a => !a.name || normalizePersonName(a.name) !== targetNorm);
+      if (updatedAvales.length !== nextAvales.length) {
+        nextAvales = updatedAvales;
         updates.avales = updatedAvales;
         modified = true;
       }
     }
 
+    if (client.avalName && normalizePersonName(client.avalName) === targetNorm) {
+      const promoted = nextAvales[0];
+      if (promoted && promoted.name) {
+        updates.avalName = promoted.name;
+        updates.avalAddress = promoted.address || '';
+        updates.avalCellphone = promoted.cellphone || '';
+        updates.avalFacadeUrl = promoted.facadeUrl || '';
+        updates.avalPhotoUrl = promoted.photoUrl || '';
+        updates.avalLatitude = promoted.latitude ?? deleteField();
+        updates.avalLongitude = promoted.longitude ?? deleteField();
+        updates.avalVisitTimestamp = promoted.visitTimestamp ?? deleteField();
+      } else {
+        updates.avalName = '';
+        updates.avalAddress = '';
+        updates.avalCellphone = '';
+        updates.avalFacadeUrl = '';
+        updates.avalPhotoUrl = '';
+        updates.avalLatitude = deleteField();
+        updates.avalLongitude = deleteField();
+        updates.avalVisitTimestamp = deleteField();
+      }
+      modified = true;
+    }
+
     if (modified) {
-      await onUpdateClient(clientId, updates);
+      try {
+        await onUpdateClient(clientId, updates);
+      } catch (e) {
+        alert("Error al desvincular aval: " + (e instanceof Error ? e.message : String(e)));
+      }
     }
   };
 
@@ -1092,33 +1297,53 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
       return;
     }
 
-    const targetNameUpper = guarantorName.trim().toUpperCase();
-
+    const targetNorm = normalizePersonName(guarantorName);
     const affectedClients = data.clients.filter(client => {
-      const matchesLegacy = client.avalName && client.avalName.trim().toUpperCase() === targetNameUpper;
-      const matchesArray = client.avales && client.avales.some(a => a.name && a.name.trim().toUpperCase() === targetNameUpper);
+      const matchesLegacy = client.avalName && normalizePersonName(client.avalName) === targetNorm;
+      const matchesArray = client.avales && client.avales.some(a => a.name && normalizePersonName(a.name) === targetNorm);
       return matchesLegacy || matchesArray;
     });
 
+    let failed = 0;
     for (const client of affectedClients) {
-      const updates: Partial<Client> = {};
-
-      if (client.avalName && client.avalName.trim().toUpperCase() === targetNameUpper) {
-        updates.avalName = '';
-        updates.avalAddress = '';
-        updates.avalCellphone = '';
-        updates.avalFacadeUrl = '';
-        updates.avalPhotoUrl = '';
-        updates.avalLatitude = undefined;
-        updates.avalLongitude = undefined;
-        updates.avalVisitTimestamp = undefined;
+      const updates: Record<string, any> = {};
+      let nextAvales: Guarantor[] = Array.isArray(client.avales) ? [...client.avales] : [];
+      if (nextAvales.length > 0) {
+        nextAvales = nextAvales.filter(a => !a.name || normalizePersonName(a.name) !== targetNorm);
+        updates.avales = nextAvales;
       }
 
-      if (client.avales && client.avales.length > 0) {
-        updates.avales = client.avales.filter(a => a.name && a.name.trim().toUpperCase() !== targetNameUpper);
+      if (client.avalName && normalizePersonName(client.avalName) === targetNorm) {
+        const promoted = nextAvales[0];
+        if (promoted && promoted.name) {
+          updates.avalName = promoted.name;
+          updates.avalAddress = promoted.address || '';
+          updates.avalCellphone = promoted.cellphone || '';
+          updates.avalFacadeUrl = promoted.facadeUrl || '';
+          updates.avalPhotoUrl = promoted.photoUrl || '';
+          updates.avalLatitude = promoted.latitude ?? deleteField();
+          updates.avalLongitude = promoted.longitude ?? deleteField();
+          updates.avalVisitTimestamp = promoted.visitTimestamp ?? deleteField();
+        } else {
+          updates.avalName = '';
+          updates.avalAddress = '';
+          updates.avalCellphone = '';
+          updates.avalFacadeUrl = '';
+          updates.avalPhotoUrl = '';
+          updates.avalLatitude = deleteField();
+          updates.avalLongitude = deleteField();
+          updates.avalVisitTimestamp = deleteField();
+        }
       }
 
-      await onUpdateClient(client.id, updates);
+      try {
+        await onUpdateClient(client.id, updates);
+      } catch {
+        failed++;
+      }
+    }
+    if (failed > 0) {
+      alert(`No se pudo actualizar ${failed} de ${affectedClients.length} cliente(s). Revisa tu conexión y reintenta.`);
     }
   };
 
@@ -1131,21 +1356,22 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
       return;
     }
 
-    const origUpper = originalName.trim().toUpperCase();
+    const origNorm = normalizePersonName(originalName);
     const newNameUpper = name.trim().toUpperCase();
     const newAddressUpper = address.trim().toUpperCase();
     const newPhone = cellphone.trim();
 
     const affectedClients = data.clients.filter(client => {
-      const matchesLegacy = client.avalName && client.avalName.trim().toUpperCase() === origUpper;
-      const matchesArray = client.avales && client.avales.some(a => a.name && a.name.trim().toUpperCase() === origUpper);
+      const matchesLegacy = client.avalName && normalizePersonName(client.avalName) === origNorm;
+      const matchesArray = client.avales && client.avales.some(a => a.name && normalizePersonName(a.name) === origNorm);
       return matchesLegacy || matchesArray;
     });
 
+    let failed = 0;
     for (const client of affectedClients) {
       const updates: Partial<Client> = {};
 
-      if (client.avalName && client.avalName.trim().toUpperCase() === origUpper) {
+      if (client.avalName && normalizePersonName(client.avalName) === origNorm) {
         updates.avalName = newNameUpper;
         updates.avalAddress = newAddressUpper;
         updates.avalCellphone = newPhone;
@@ -1153,7 +1379,7 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
 
       if (client.avales && client.avales.length > 0) {
         updates.avales = client.avales.map(a => {
-          if (a.name && a.name.trim().toUpperCase() === origUpper) {
+          if (a.name && normalizePersonName(a.name) === origNorm) {
             return {
               ...a,
               name: newNameUpper,
@@ -1165,9 +1391,16 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
         });
       }
 
-      await onUpdateClient(client.id, updates);
+      try {
+        await onUpdateClient(client.id, updates);
+      } catch {
+        failed++;
+      }
     }
 
+    if (failed > 0) {
+      alert(`Se editó parcialmente: falló en ${failed} de ${affectedClients.length} cliente(s).`);
+    }
     setEditingGuarantor(null);
   };
 
@@ -1206,7 +1439,7 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
       setEditClientAvalGuarantees(editClientAvalGuarantees.filter((_, i) => i !== index));
   };
 
-  const handleManualWeekSubmit = (e: React.FormEvent) => {
+  const handleManualWeekSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!manualWeekName || !manualWeekDate) return;
     if (!selectedFinancieraForWeeks) {
@@ -1214,17 +1447,21 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
         return;
     }
     const dateObj = new Date(manualWeekDate + 'T00:00:00');
-    onAddManualWeek(manualWeekName, dateObj.getTime(), selectedFinancieraForWeeks);
-    setManualWeekName(''); setManualWeekDate('');
-    alert("Semana registrada.");
+    try {
+      await onAddManualWeek(manualWeekName, dateObj.getTime(), selectedFinancieraForWeeks);
+      setManualWeekName(''); setManualWeekDate('');
+      alert("Semana registrada.");
+    } catch (err) {
+      alert("Error al registrar la semana: " + (err instanceof Error ? err.message : String(err)));
+    }
   };
 
   // SUPERVISOR HANDLERS
-  const handleSupervisorSubmit = (e: React.FormEvent) => {
+  const handleSupervisorSubmit = (e: React.FormEvent): boolean => {
       e.preventDefault();
       if (!supName || !supPin || !supFinId) {
           alert("Complete nombre, PIN y seleccione una financiera.");
-          return;
+          return false;
       }
       const bDay = supBirthDay ? parseInt(supBirthDay) : undefined;
       const bMonth = supBirthMonth ? parseInt(supBirthMonth) : undefined;
@@ -1235,6 +1472,7 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
           onAddSupervisor(supName, supPin, supCanEdit, supCanArchive, supCanEditPhotos, supFinId, bDay, bMonth);
       }
       setSupName(''); setSupPin(''); setSupCanEdit(false); setSupCanArchive(false); setSupCanEditPhotos(false); setSupFinId(''); setSupBirthDay(''); setSupBirthMonth('');
+      return true;
   };
 
   const startEditSup = (sup: Supervisor) => {
@@ -1513,7 +1751,8 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
     }
     html += `</body></html>`;
     printWindow.document.write(html); printWindow.document.close(); printWindow.focus();
-    setTimeout(() => { printWindow.print(); printWindow.close(); }, 500);
+    printWindow.onafterprint = () => { try { printWindow.close(); } catch { /* ignore */ } };
+    setTimeout(() => { printWindow.print(); }, 400);
   };
 
   // Helper to convert images to Base64 to bypass CORS in canvas
@@ -1535,28 +1774,25 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
 
   const exportClientPDF = async (client: Client) => {
     setIsExporting(true);
+    let clone: HTMLElement | null = null;
     try {
         const input = document.getElementById('printable-report');
         if (!input) throw new Error("No element");
 
-        // 1. Clonar el nodo para no modificar el DOM real
-        const clone = input.cloneNode(true) as HTMLElement;
-        clone.style.width = '800px'; // Forzar ancho para PDF consistente
+        clone = input.cloneNode(true) as HTMLElement;
+        clone.style.width = '800px';
         document.body.appendChild(clone);
         
-        // 2. Encontrar todas las imágenes en el clon y convertirlas a Base64
         const images = clone.getElementsByTagName('img');
         for (let i = 0; i < images.length; i++) {
            const img = images[i];
            if (img.src && !img.src.startsWith('data:')) {
-               // Show placeholder loading/processing could be nice but invisible here
                const base64 = await convertImgToBase64(img.src);
                img.src = base64;
-               img.removeAttribute('crossorigin'); // Limpiar atributos problemáticos
+               img.removeAttribute('crossorigin');
            }
         }
 
-        // 3. Generar Canvas desde el clon procesado (dynamic imports)
         const [{ default: html2canvas }, { jsPDF }] = await Promise.all([
             import('html2canvas'),
             import('jspdf'),
@@ -1569,10 +1805,6 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
             allowTaint: true 
         });
 
-        // 4. Limpiar
-        document.body.removeChild(clone);
-
-        // 5. PDF
         const imgData = canvas.toDataURL('image/png');
         const pdf = new jsPDF('p', 'mm', 'a4');
         const pdfWidth = pdf.internal.pageSize.getWidth();
@@ -1588,9 +1820,12 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
     } catch (e) { 
         console.error(e);
         if (confirm("Error generando PDF avanzado. ¿Usar impresión simple del navegador?")) {
-             window.print(); // Fallback final
+             window.print();
         }
     } finally { 
+        if (clone && clone.parentNode) {
+            clone.parentNode.removeChild(clone);
+        }
         setIsExporting(false); 
     }
   };
@@ -1677,17 +1912,24 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
                 y += 5;
             }
 
-            // Line 4: Guarantees
-            const guarantees = client.guarantees.map(g => g.description).join(", ") || "Ninguna";
+            // Line 4: Guarantees (null-safe)
+            const rawGuarantees = Array.isArray(client.guarantees) ? client.guarantees : [];
+            const guarantees = rawGuarantees.map(g => typeof g === 'string' ? g : (g?.description || '')).filter(Boolean).join(", ") || "Ninguna";
             const splitGuarantees = doc.splitTextToSize(`Garantías: ${guarantees}`, 190);
             doc.text(splitGuarantees, 10, y);
             y += (splitGuarantees.length * 5);
 
-            // Line 5: Aval
-            if (client.avalName) {
-                doc.text(`Aval: ${client.avalName} (${client.avalCellphone || 'N/A'}) - ${client.avalAddress || 'Sin dirección'}`, 10, y);
+            // Line 5: Avales (supports modern avales[] and legacy single aval)
+            const pdfAvales = (Array.isArray(client.avales) && client.avales.length > 0)
+                ? client.avales
+                : (client.avalName ? [{ name: client.avalName, cellphone: client.avalCellphone, address: client.avalAddress }] : []);
+            pdfAvales.forEach((av, ai) => {
+                if (!av?.name) return;
+                if (y > 275) { doc.addPage(); y = 20; }
+                const label = pdfAvales.length > 1 ? `Aval ${ai + 1}` : 'Aval';
+                doc.text(`${label}: ${av.name} (${av.cellphone || 'N/A'}) - ${av.address || 'Sin dirección'}`, 10, y);
                 y += 5;
-            }
+            });
 
             // Separator
             doc.setDrawColor(200);
@@ -1898,8 +2140,9 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
                             </div>
                             <div className="p-6">
                                 <form onSubmit={(e) => {
-                                    handleSupervisorSubmit(e);
-                                    setShowSupModal(false);
+                                    if (handleSupervisorSubmit(e)) {
+                                        setShowSupModal(false);
+                                    }
                                 }} className="space-y-5">
                                     <div className="space-y-1">
                                         <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest px-1">Nombre Completo</label>
@@ -2272,7 +2515,7 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
                         <button onClick={handleExportClientsPDF} className="bg-red-600 text-white px-4 py-2 rounded-lg text-[10px] font-black uppercase shadow-md hover:bg-red-700 transition-colors flex items-center gap-2">
                             <FileText className="w-4 h-4" /> PDF
                         </button>
-                        {duplicateClientGroups.length > 0 && (
+                        {isSuperAdmin && duplicateClientGroups.length > 0 && (
                             <button 
                                 onClick={() => setShowMergeDuplicatesModal(true)} 
                                 className="bg-gradient-to-r from-amber-500 to-orange-500 text-white px-3.5 py-2 rounded-lg text-[10px] font-black uppercase shadow-md hover:from-amber-600 hover:to-orange-600 transition-all flex items-center gap-1.5 animate-pulse"
@@ -2433,11 +2676,15 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
                                                 if (found.length === 0) {
                                                     setGlobalSearchStatus('Sin coincidencias en el servidor.');
                                                 } else {
-                                                    // Ensure found historical records are immediately visible
                                                     if (filterWeekId !== 'ALL') setFilterWeekId('ALL');
                                                     if (filterClientActivity !== 'ALL') setFilterClientActivity('ALL');
-                                                    setGlobalSearchStatus(`${found.length} coincidencia(s) encontrada(s) en el servidor (mostrando todas las semanas).`);
+                                                    if (filterFinancieraId !== 'ALL') setFilterFinancieraId('ALL');
+                                                    if (filterSupervisorId !== 'ALL') setFilterSupervisorId('ALL');
+                                                    if (activeCompletionFilters.length > 0) setActiveCompletionFilters([]);
+                                                    setGlobalSearchStatus(`${found.length} coincidencia(s) encontrada(s) en el servidor (filtros limpiados).`);
                                                 }
+                                            } catch {
+                                                setGlobalSearchStatus('Error al consultar el servidor.');
                                             } finally {
                                                 setIsSearchingGlobal(false);
                                             }
@@ -2459,11 +2706,15 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
                                             if (found.length === 0) {
                                                 setGlobalSearchStatus('Sin coincidencias en el servidor.');
                                             } else {
-                                                // Switch week/activity filters to ALL so historical results aren't silently hidden
                                                 if (filterWeekId !== 'ALL') setFilterWeekId('ALL');
                                                 if (filterClientActivity !== 'ALL') setFilterClientActivity('ALL');
-                                                setGlobalSearchStatus(`${found.length} coincidencia(s) encontrada(s) en el servidor (mostrando todas las semanas).`);
+                                                if (filterFinancieraId !== 'ALL') setFilterFinancieraId('ALL');
+                                                if (filterSupervisorId !== 'ALL') setFilterSupervisorId('ALL');
+                                                if (activeCompletionFilters.length > 0) setActiveCompletionFilters([]);
+                                                setGlobalSearchStatus(`${found.length} coincidencia(s) encontrada(s) en el servidor (filtros limpiados).`);
                                             }
+                                        } catch {
+                                            setGlobalSearchStatus('Error al consultar el servidor.');
                                         } finally {
                                             setIsSearchingGlobal(false);
                                         }
@@ -3084,7 +3335,11 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
                                         {(() => {
                                             const activeCount = guarantor.activeClientsCount;
                                             const isOwnCredit = !!guarantor.linkedClientId;
-                                            const limit = isOwnCredit ? 1 : 2;
+                                            const firstLinkedFinId = guarantor.clients[0]?.id ? data.clients.find(c => c.id === guarantor.clients[0].id)?.financieraId : undefined;
+                                            const finObj = firstLinkedFinId ? financierasById.get(firstLinkedFinId) : undefined;
+                                            const limit = isOwnCredit
+                                                ? (finObj?.maxClientAsAval ?? 1)
+                                                : (finObj?.maxAvalRegistrations ?? 2);
                                             const hasReachedLimit = activeCount >= limit;
                                             const inactiveFreedCount = guarantor.clients.length - activeCount;
 
@@ -3253,59 +3508,226 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
             </div>
         )}
 
-        {/* LOTES QR */}
+        {/* LOTES QR (Separados por financiera con secuencia independiente) */}
         {activeTab === 'qrs' && isSuperAdmin && (
-            <div className="p-6">
-                 <div className="flex flex-col md:flex-row justify-between items-end mb-8 gap-6 bg-slate-50 p-6 rounded-3xl border border-slate-100 shadow-sm">
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 w-full md:w-auto flex-1">
-                        <div className="space-y-1">
-                            <label className="text-[9px] font-black text-slate-400 uppercase tracking-widest px-1">Prefijo Folios</label>
-                            <input type="text" value={tempPrefix} onChange={e => setTempPrefix(e.target.value.toUpperCase())} className="w-full p-3 border border-slate-200 bg-white text-slate-900 font-bold rounded-xl outline-none text-sm uppercase focus:ring-2 focus:ring-indigo-500" placeholder="Ej: ZONA-A"/>
-                        </div>
-                        <div className="space-y-1">
-                            <label className="text-[9px] font-black text-slate-400 uppercase tracking-widest px-1">Cantidad QR</label>
-                            <input type="number" min="1" max="100" value={qrCount} onChange={e => setQrCount(parseInt(e.target.value))} className="w-full p-3 border border-slate-200 bg-white text-slate-900 font-bold rounded-xl outline-none text-sm focus:ring-2 focus:ring-indigo-500"/>
-                        </div>
-                        <div className="space-y-1">
-                            <label className="text-[9px] font-black text-slate-400 uppercase tracking-widest px-1">Financiera</label>
-                            <select value={qrFinId} onChange={e => setQrFinId(e.target.value)} className="w-full p-3 border border-slate-200 bg-white text-slate-900 font-bold rounded-xl outline-none text-sm uppercase focus:ring-2 focus:ring-indigo-500">
-                                <option value="">SELECCIONAR...</option>
-                                {data.financieras.map(f => <option key={f.id} value={f.id}>{f.name}</option>)}
-                            </select>
-                        </div>
-                    </div>
-                    <button onClick={() => {
-                        if (!qrFinId) { alert("Seleccione una financiera."); return; }
-                        onGenerateQR(qrCount, tempPrefix, qrFinId);
-                    }} className="w-full md:w-auto bg-indigo-600 text-white px-8 py-3.5 rounded-2xl font-black uppercase text-xs shadow-xl shadow-indigo-100 flex items-center justify-center gap-2 transition-all active:scale-95"><Plus className="w-4 h-4" /> Generar Lote QR</button>
+            <div className="p-4 sm:p-6 space-y-6">
+                 {/* Menú de Financieras */}
+                 <div className="flex flex-wrap gap-2">
+                    {data.financieras.map(fin => {
+                        const st = qrStatsByFinanciera.get(fin.id);
+                        const isSelected = selectedQrFinId === fin.id;
+                        return (
+                            <button
+                                key={fin.id}
+                                type="button"
+                                onClick={() => setSelectedQrFinId(fin.id)}
+                                className={`px-4 py-3 rounded-2xl border text-left transition-all flex items-center gap-3 active:scale-95 ${
+                                    isSelected
+                                        ? 'bg-indigo-600 text-white border-indigo-600 shadow-lg shadow-indigo-100'
+                                        : 'bg-white text-slate-700 border-slate-200 hover:border-indigo-300 hover:bg-indigo-50/40'
+                                }`}
+                            >
+                                <div className={`p-2 rounded-xl ${isSelected ? 'bg-white/20 text-white' : 'bg-indigo-50 text-indigo-600'}`}>
+                                    <Building2 className="w-4 h-4" />
+                                </div>
+                                <div>
+                                    <p className="text-[11px] font-black uppercase leading-tight">{fin.name}</p>
+                                    <p className={`text-[9px] font-bold uppercase mt-0.5 ${isSelected ? 'text-indigo-100' : 'text-slate-400'}`}>
+                                        {st?.batches.length || 0} lote(s) · {st?.lastCode ? `Últ: ${st.lastCode}` : 'Sin QRs'}
+                                    </p>
+                                </div>
+                            </button>
+                        );
+                    })}
+                    {unassignedBatchesCount > 0 && (
+                        <button
+                            type="button"
+                            onClick={() => setSelectedQrFinId('__NONE__')}
+                            className={`px-4 py-3 rounded-2xl border text-left transition-all flex items-center gap-3 active:scale-95 ${
+                                selectedQrFinId === '__NONE__'
+                                    ? 'bg-slate-700 text-white border-slate-700 shadow-lg'
+                                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                            }`}
+                        >
+                            <div className={`p-2 rounded-xl ${selectedQrFinId === '__NONE__' ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-500'}`}>
+                                <QrCode className="w-4 h-4" />
+                            </div>
+                            <div>
+                                <p className="text-[11px] font-black uppercase leading-tight">Sin financiera</p>
+                                <p className={`text-[9px] font-bold uppercase mt-0.5 ${selectedQrFinId === '__NONE__' ? 'text-slate-200' : 'text-slate-400'}`}>
+                                    {unassignedBatchesCount} lote(s)
+                                </p>
+                            </div>
+                        </button>
+                    )}
                  </div>
 
-                 <div className="flex items-center gap-4 mb-6 px-2">
-                    <label className="flex items-center gap-3 cursor-pointer bg-white border border-slate-200 p-3 rounded-2xl shadow-sm hover:border-indigo-300 transition-colors">
-                        <input type="checkbox" checked={exportUnusedOnly} onChange={e => setExportUnusedOnly(e.target.checked)} className="w-5 h-5 text-indigo-600 rounded focus:ring-indigo-500"/>
+                 {/* Resumen y Generador para la Financiera seleccionada */}
+                 {selectedQrFinId && selectedQrFinId !== '__NONE__' && (
+                     <div className="bg-slate-50 p-5 sm:p-6 rounded-3xl border border-slate-200/80 shadow-sm space-y-5">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200/70 pb-4">
+                            <div>
+                                <h3 className="text-sm font-black text-indigo-900 uppercase tracking-tight">
+                                    {financierasById.get(selectedQrFinId)?.name || 'Financiera'}
+                                </h3>
+                                <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mt-0.5">
+                                    {activeQrStats?.totalCodes.toLocaleString('es-MX') || 0} QR(s) generados en {activeQrBatches.length} lote(s)
+                                </p>
+                            </div>
+                            <div className="flex flex-wrap gap-2">
+                                <div className="px-3.5 py-2 bg-white rounded-xl border border-slate-200">
+                                    <p className="text-[8px] font-black text-slate-400 uppercase">Último QR (lote más reciente)</p>
+                                    <p className="text-xs font-mono font-black text-slate-800">{activeQrStats?.lastCode || 'NINGUNO'}</p>
+                                </div>
+                                <div className="px-3.5 py-2 bg-indigo-50 rounded-xl border border-indigo-100">
+                                    <p className="text-[8px] font-black text-indigo-500 uppercase">Siguiente Disponible</p>
+                                    <p className="text-xs font-mono font-black text-indigo-700">
+                                        {tempPrefix.trim().toUpperCase()}{activeQrStats?.nextSeq || qrStartSeq || '0001'}
+                                    </p>
+                                </div>
+                            </div>
+                        </div>
+                        {activeQrStats?.maxHistoricalCode && activeQrStats.lastCode && activeQrStats.maxHistoricalCode !== activeQrStats.lastCode && (
+                            <p className="text-[9.5px] font-bold text-amber-700 bg-amber-50 border border-amber-200/80 rounded-xl px-3 py-1.5">
+                                Nota: hay un lote antiguo con numeración mayor ({activeQrStats.maxHistoricalCode}), pero el seguimiento continúa desde tu último lote ({activeQrStats.lastCode}).
+                            </p>
+                        )}
+
+                        <div className="flex flex-col lg:flex-row justify-between items-stretch lg:items-end gap-4">
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 flex-1">
+                                <div className="space-y-1">
+                                    <label className="text-[9px] font-black text-slate-400 uppercase tracking-widest px-1">Prefijo (ej. FT)</label>
+                                    <input
+                                        type="text"
+                                        value={tempPrefix}
+                                        onChange={e => setTempPrefix(e.target.value.toUpperCase().replace(/\s+/g, ''))}
+                                        className="w-full p-3 border border-slate-200 bg-white text-slate-900 font-bold font-mono rounded-xl outline-none text-sm uppercase focus:ring-2 focus:ring-indigo-500"
+                                        placeholder="Ej: FT"
+                                    />
+                                </div>
+                                <div className="space-y-1">
+                                    <label className="text-[9px] font-black text-slate-400 uppercase tracking-widest px-1">Iniciar en número</label>
+                                    <input
+                                        type="text"
+                                        inputMode="numeric"
+                                        value={qrStartSeq}
+                                        onChange={e => setQrStartSeq(e.target.value.replace(/\D/g, ''))}
+                                        className="w-full p-3 border border-slate-200 bg-white text-indigo-700 font-black font-mono rounded-xl outline-none text-sm focus:ring-2 focus:ring-indigo-500"
+                                        placeholder="Ej: 7500"
+                                    />
+                                </div>
+                                <div className="space-y-1">
+                                    <label className="text-[9px] font-black text-slate-400 uppercase tracking-widest px-1">Cantidad QR (máx. 5000)</label>
+                                    <input
+                                        type="number"
+                                        min="1"
+                                        max="5000"
+                                        value={Number.isNaN(qrCount) || qrCount === 0 ? '' : qrCount}
+                                        onChange={e => setQrCount(e.target.value === '' ? 0 : Math.max(0, Math.min(5000, parseInt(e.target.value, 10) || 0)))}
+                                        className="w-full p-3 border border-slate-200 bg-white text-slate-900 font-bold font-mono rounded-xl outline-none text-sm focus:ring-2 focus:ring-indigo-500"
+                                        placeholder="Ej: 1000"
+                                    />
+                                </div>
+                            </div>
+                            <button
+                                disabled={isGeneratingQR}
+                                onClick={async () => {
+                                    const targetFin = selectedQrFinId;
+                                    if (!targetFin || targetFin === '__NONE__') { alert("Seleccione una financiera."); return; }
+                                    const cleanPfx = tempPrefix.trim().toUpperCase();
+                                    if (!cleanPfx) { alert("El prefijo QR no puede estar vacío."); return; }
+                                    if (!/^\d+$/.test(qrStartSeq.trim())) { alert("El número inicial debe contener solo dígitos."); return; }
+                                    if (!Number.isInteger(qrCount) || qrCount < 1 || qrCount > 5000) { alert("Ingresa una cantidad entre 1 y 5000."); return; }
+                                    const finName = financierasById.get(targetFin)?.name || 'esta financiera';
+                                    if (qrPreviewRange && !confirm(`¿Generar ${qrPreviewRange.count.toLocaleString('es-MX')} códigos QR para ${finName}?\n\nRango: ${qrPreviewRange.first} → ${qrPreviewRange.last}\nEl siguiente disponible quedará en: ${qrPreviewRange.next}`)) {
+                                        return;
+                                    }
+                                    setIsGeneratingQR(true);
+                                    try {
+                                        await onGenerateQR(qrCount, cleanPfx, targetFin, qrStartSeq.trim());
+                                        if (qrPreviewRange) {
+                                            setQrStartSeq(qrPreviewRange.next.slice(cleanPfx.length));
+                                        }
+                                        alert(`Lote generado correctamente (${qrPreviewRange?.first} → ${qrPreviewRange?.last}).`);
+                                    } catch (e) {
+                                        alert("Error al generar lote QR: " + (e instanceof Error ? e.message : String(e)));
+                                    } finally {
+                                        setIsGeneratingQR(false);
+                                    }
+                                }}
+                                className="w-full lg:w-auto bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white px-7 py-3.5 rounded-2xl font-black uppercase text-xs shadow-xl shadow-indigo-100 flex items-center justify-center gap-2 transition-all active:scale-95 whitespace-nowrap"
+                            >
+                                {isGeneratingQR ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
+                                {isGeneratingQR ? 'Generando...' : 'Generar Lote QR'}
+                            </button>
+                        </div>
+
+                        {qrPreviewRange && (
+                            <div className="bg-white border border-indigo-100 rounded-2xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[10px]">
+                                <span className="font-bold text-slate-600 uppercase">
+                                    Vista previa: <span className="font-mono font-black text-indigo-700">{qrPreviewRange.first}</span> → <span className="font-mono font-black text-indigo-700">{qrPreviewRange.last}</span> ({qrPreviewRange.count.toLocaleString('es-MX')} códigos)
+                                </span>
+                                <span className="font-bold text-slate-400 uppercase">
+                                    Próximo folio: <span className="font-mono font-black text-emerald-600">{qrPreviewRange.next}</span>
+                                </span>
+                            </div>
+                        )}
+                     </div>
+                 )}
+
+                 <div className="flex items-center justify-between flex-wrap gap-3 px-1">
+                    <label className="flex items-center gap-3 cursor-pointer bg-white border border-slate-200 px-4 py-2.5 rounded-2xl shadow-sm hover:border-indigo-300 transition-colors">
+                        <input type="checkbox" checked={exportUnusedOnly} onChange={e => setExportUnusedOnly(e.target.checked)} className="w-4 h-4 text-indigo-600 rounded focus:ring-indigo-500"/>
                         <span className="text-[10px] font-black text-slate-600 uppercase tracking-widest">Exportar solo disponibles (No asignados)</span>
                     </label>
+                    <p className="text-[10px] font-black text-slate-400 uppercase">
+                        Mostrando {activeQrBatches.length} lote(s)
+                    </p>
                  </div>
 
                  <div className="space-y-4">
-                    {sortedBatches.map(batch => {
+                    {activeQrBatches.length === 0 ? (
+                        <div className="p-10 bg-slate-50 border-2 border-dashed border-slate-200 rounded-3xl text-center">
+                            <QrCode className="w-8 h-8 text-slate-300 mx-auto mb-2" />
+                            <p className="text-xs font-black text-slate-400 uppercase">Esta financiera aún no tiene lotes QR generados</p>
+                        </div>
+                    ) : activeQrBatches.map(batch => {
                         const isExpanded = expandedBatchId === batch.id;
+                        const codes = Array.isArray(batch.codes) ? batch.codes : [];
+                        const firstCode = codes[0] || '';
+                        const lastCode = codes[codes.length - 1] || '';
+                        const usedCount = codes.reduce((acc, code) => acc + (clientIdsSet.has(code) ? 1 : 0), 0);
+                        const freeCount = codes.length - usedCount;
+                        const showAllCodes = !!expandedBatchShowAll[batch.id];
+                        const visibleCodes = showAllCodes ? codes : codes.slice(0, 120);
                         return (
                             <div key={batch.id} className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden transition-all">
-                                <div className="p-5 flex flex-col md:flex-row justify-between items-center gap-4 hover:bg-slate-50">
-                                        <div className="flex items-center gap-4">
-                                            <div className="p-3 bg-indigo-50 rounded-xl text-indigo-600"><QrCode className="w-6 h-6"/></div>
-                                            <div>
-                                                <p className="font-black text-slate-800 uppercase text-xs tracking-tight">LOTE {batch.id.substring(2,12)}</p>
-                                                <div className="flex items-center gap-2">
-                                                    <p className="text-[9px] text-slate-400 font-bold uppercase">{new Date(batch.createdAt).toLocaleString()}</p>
-                                                    {batch.financieraId && (
-                                                        <span className="px-1.5 py-0.5 bg-indigo-100 text-indigo-600 rounded text-[8px] font-bold uppercase">{financierasById.get(batch.financieraId)?.name || 'FINANCIERA'}</span>
+                                <div className="p-4 sm:p-5 flex flex-col md:flex-row justify-between items-start md:items-center gap-4 hover:bg-slate-50">
+                                        <div className="flex items-center gap-3.5 min-w-0">
+                                            <div className="p-3 bg-indigo-50 rounded-xl text-indigo-600 flex-shrink-0"><QrCode className="w-6 h-6"/></div>
+                                            <div className="min-w-0">
+                                                <div className="flex flex-wrap items-center gap-2">
+                                                    <p className="font-black text-slate-800 uppercase text-xs tracking-tight font-mono">
+                                                        {firstCode && lastCode ? `${firstCode} → ${lastCode}` : `LOTE ${batch.id.substring(2,12)}`}
+                                                    </p>
+                                                    <span className="px-2 py-0.5 bg-slate-100 text-slate-600 rounded text-[8.5px] font-black uppercase">
+                                                        {codes.length.toLocaleString('es-MX')} QRs
+                                                    </span>
+                                                    <span className="px-2 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-100 rounded text-[8.5px] font-black uppercase">
+                                                        {freeCount.toLocaleString('es-MX')} libres
+                                                    </span>
+                                                    {usedCount > 0 && (
+                                                        <span className="px-2 py-0.5 bg-indigo-50 text-indigo-700 border border-indigo-100 rounded text-[8.5px] font-black uppercase">
+                                                            {usedCount.toLocaleString('es-MX')} usados
+                                                        </span>
                                                     )}
                                                 </div>
+                                                <p className="text-[9px] text-slate-400 font-bold uppercase mt-1">
+                                                    {new Date(batch.createdAt).toLocaleString()} · Lote {batch.id.substring(2,12)}
+                                                </p>
                                             </div>
                                         </div>
-                                    <div className="flex gap-2">
+                                    <div className="flex gap-2 flex-shrink-0">
                                         <button onClick={() => handleExportPDFBatch(batch)} title="Descargar Etiquetas PDF" className="p-2.5 text-red-600 bg-red-50 rounded-xl hover:bg-red-600 hover:text-white transition-all shadow-sm"><FileText className="w-4 h-4"/></button>
                                         <button onClick={() => handleDownloadJPGZip(batch)} title="Descargar ZIP con JPGs" className="p-2.5 text-blue-600 bg-blue-50 rounded-xl hover:bg-blue-600 hover:text-white transition-all shadow-sm"><ImageIconLucide className="w-4 h-4"/></button>
                                         <button onClick={() => handlePrintBatch(batch)} title="Vista de Impresión Rápida" className="p-2.5 text-emerald-600 bg-emerald-50 rounded-xl hover:bg-emerald-600 hover:text-white transition-all shadow-sm"><Printer className="w-4 h-4"/></button>
@@ -3314,10 +3736,10 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
                                     </div>
                                 </div>
                                 {isExpanded && (
-                                    <div className="px-5 pb-5 pt-2 border-t border-slate-100 bg-slate-50/50">
+                                    <div className="px-5 pb-5 pt-3 border-t border-slate-100 bg-slate-50/50 space-y-3">
                                         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2">
-                                            {batch.codes.map(code => {
-                                                const assignedClient = data.clients.find(c => c.id === code);
+                                            {visibleCodes.map(code => {
+                                                const assignedClient = clientsById.get(code);
                                                 return (
                                                     <div key={code} className={`p-2 rounded-xl border text-center transition-all ${assignedClient ? 'bg-slate-100 border-slate-200 opacity-60' : 'bg-white border-indigo-100 shadow-sm'}`}>
                                                         <p className="text-[10px] font-mono font-bold">{code}</p>
@@ -3326,6 +3748,17 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
                                                 );
                                             })}
                                         </div>
+                                        {codes.length > 120 && (
+                                            <div className="text-center pt-1">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setExpandedBatchShowAll(prev => ({ ...prev, [batch.id]: !showAllCodes }))}
+                                                    className="px-5 py-2 bg-white border border-indigo-200 text-indigo-700 rounded-xl text-[10px] font-black uppercase hover:bg-indigo-50 transition-colors"
+                                                >
+                                                    {showAllCodes ? 'Mostrar menos (primeros 120)' : `Mostrar todos (${codes.length.toLocaleString('es-MX')} QRs)`}
+                                                </button>
+                                            </div>
+                                        )}
                                     </div>
                                 )}
                             </div>
@@ -3471,10 +3904,12 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
                                                         Diseño V1
                                                     </button>
                                                     <button 
-                                                        onClick={() => setDesignVersion('v2')} 
-                                                        className={`flex-1 py-3 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all ${designVersion === 'v2' ? 'bg-white shadow-sm text-indigo-600 border border-indigo-100' : 'text-slate-400 hover:text-slate-600'}`}
+                                                        type="button"
+                                                        disabled
+                                                        title="Diseño V2 deshabilitado temporalmente hasta completar paridad funcional y permisos"
+                                                        className="flex-1 py-3 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all text-slate-300 bg-slate-100 cursor-not-allowed"
                                                     >
-                                                        Diseño V2 (Moderno)
+                                                        Diseño V2 (Próx.)
                                                     </button>
                                                 </div>
                                             </div>
@@ -3507,7 +3942,7 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
                                                         min="1"
                                                         max="1440"
                                                         value={supervisorSessionTimeoutMinutes}
-                                                        onChange={e => setSupervisorSessionTimeoutMinutes(Math.max(1, Math.min(1440, parseInt(e.target.value, 10) || 60)))}
+                                                        onChange={e => { isSettingsDirtyRef.current = true; setSupervisorSessionTimeoutMinutes(e.target.value); }}
                                                         className="w-28 p-3.5 bg-indigo-50/40 border border-indigo-100 rounded-2xl font-black text-indigo-700 text-center text-sm outline-none focus:ring-2 focus:ring-indigo-500 transition-all"
                                                     />
                                                 </div>
@@ -3662,7 +4097,7 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
 
                                                 <div className="space-y-1">
                                                     <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest px-1">Siguiente Secuencia QR</label>
-                                                    <input type="text" value={sequence} onChange={e => setSequence(e.target.value)} className="w-full p-4 bg-white border border-indigo-100 rounded-2xl font-bold text-indigo-600 outline-none focus:ring-2 focus:ring-indigo-500 transition-all" />
+                                                    <input type="text" inputMode="numeric" value={sequence} onChange={e => { isSettingsDirtyRef.current = true; setSequence(e.target.value.replace(/\D/g, '')); }} className="w-full p-4 bg-white border border-indigo-100 rounded-2xl font-bold text-indigo-600 outline-none focus:ring-2 focus:ring-indigo-500 transition-all" />
                                                 </div>
                                             </div>
                                         </div>
@@ -3970,7 +4405,7 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
                                                 {editingFin && (
                                                     <button 
                                                         type="button" 
-                                                        onClick={() => { setEditingFin(null); setFinName(''); setFinMinGuarantees(0); setFinRequireClientPhoto(false); setFinRequireFacade(false); setFinRequireGuaranteesForAval(false); setFinMinGuaranteesForAval(0); setFinRequireGuarantorPhoto(false); setFinRequireGuarantorFacade(true); setFinMaxClientActiveLoans(1); setFinMaxAvalRegistrations(2); setFinMaxClientAsAval(2); setFinLogoUrl(''); setFinLogoGifUrl(''); setFinBirthdayPetUrl(''); setFinCycleStartDay(6); }} 
+                                                        onClick={() => { setEditingFin(null); setFinName(''); setFinMinGuarantees(0); setFinRequireClientPhoto(false); setFinRequireFacade(false); setFinGuarantorRules([]); setRuleMin(''); setRuleMax(''); setRuleGuarantors('1'); setFinRequireGuaranteesForAval(false); setFinMinGuaranteesForAval(0); setFinRequireGuarantorPhoto(false); setFinRequireGuarantorFacade(true); setFinMaxClientActiveLoans(1); setFinMaxAvalRegistrations(2); setFinMaxClientAsAval(2); setFinLogoUrl(''); setFinLogoGifUrl(''); setFinBirthdayPetUrl(''); setFinCycleStartDay(6); }} 
                                                         className="flex-1 bg-white text-slate-400 py-4 rounded-2xl font-black text-[10px] uppercase border border-slate-200 hover:bg-slate-50 transition-all"
                                                     >
                                                         Cancelar
@@ -4168,10 +4603,7 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
                                                                     </p>
                                                                     <div className="flex flex-col gap-0.5">
                                                                         <span className="text-[9px] font-mono font-black text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-100 uppercase tracking-tight">
-                                                                            ID API: W-{w.startDate}-{w.endDate || (w.startDate + 604799999)}
-                                                                        </span>
-                                                                        <span className="text-[8px] font-mono font-bold text-slate-300 uppercase px-1">
-                                                                            DOC ID: {w.id}
+                                                                            ID API: {w.id}
                                                                         </span>
                                                                     </div>
                                                                 </div>
@@ -4800,7 +5232,7 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
                                         </div>
                                         <div className="space-y-1">
                                             <label className="text-[9px] font-black text-slate-400 uppercase tracking-widest px-1">Crédito ($)</label>
-                                            <input type="number" value={editClientCredit} onChange={e => setEditClientCredit(parseFloat(e.target.value))} className="w-full p-3 border border-slate-200 rounded-xl font-bold text-indigo-600 bg-white focus:ring-2 focus:ring-indigo-500 outline-none text-xs" />
+                                            <input type="number" value={editClientCredit} onChange={e => setEditClientCredit(e.target.value)} className="w-full p-3 border border-slate-200 rounded-xl font-bold text-indigo-600 bg-white focus:ring-2 focus:ring-indigo-500 outline-none text-xs" />
                                         </div>
                                     </div>
                                     <div className="space-y-1">
@@ -5301,14 +5733,18 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
                               Cancelar
                           </button>
                           <button
-                              onClick={() => {
-                                  if (targetMoveWeekId) {
-                                      onMoveClientsToWeek(Array.from(selectedClientIds), targetMoveWeekId);
+                              onClick={async () => {
+                                  if (!targetMoveWeekId) {
+                                      alert('Por favor selecciona una semana.');
+                                      return;
+                                  }
+                                  try {
+                                      await onMoveClientsToWeek(Array.from(selectedClientIds), targetMoveWeekId);
                                       setShowMoveWeekModal(false);
                                       setSelectedClientIds(new Set());
                                       setTargetMoveWeekId('');
-                                  } else {
-                                      alert('Por favor selecciona una semana.');
+                                  } catch (e) {
+                                      alert('No se pudieron mover los clientes: ' + (e instanceof Error ? e.message : String(e)));
                                   }
                               }}
                               disabled={!targetMoveWeekId}

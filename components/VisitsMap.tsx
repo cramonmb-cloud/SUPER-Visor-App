@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { Client, Visit, Supervisor, Financiera } from '../types';
@@ -49,6 +49,7 @@ export const VisitsMap: React.FC<VisitsMapProps> = ({ clients, visits, superviso
   const lastBoundsKeyRef = useRef<string>('');
   const onClientClickRef = useRef(onClientClick);
   onClientClickRef.current = onClientClick;
+  const [visibleSupervisorIds, setVisibleSupervisorIds] = useState<string[]>([]);
 
   const { supervisorsById, supervisorColorById } = useMemo(() => {
     const byId = new Map<string, Supervisor>();
@@ -95,8 +96,17 @@ export const VisitsMap: React.FC<VisitsMapProps> = ({ clients, visits, superviso
       map.invalidateSize();
     }, 250);
 
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && mapContainerRef.current) {
+      resizeObserver = new ResizeObserver(() => {
+        map.invalidateSize();
+      });
+      resizeObserver.observe(mapContainerRef.current);
+    }
+
     return () => {
       clearTimeout(timer);
+      resizeObserver?.disconnect();
       layerGroup.clearLayers();
       map.remove();
       mapInstanceRef.current = null;
@@ -113,6 +123,7 @@ export const VisitsMap: React.FC<VisitsMapProps> = ({ clients, visits, superviso
     layerGroup.clearLayers();
 
     const bounds = L.latLngBounds([]);
+    const presentSupIds = new Set<string>();
     let markerCount = 0;
     const useFastMarkers = clients.length > 150;
     const iconCache = new Map<string, L.DivIcon>();
@@ -170,7 +181,14 @@ export const VisitsMap: React.FC<VisitsMapProps> = ({ clients, visits, superviso
       const lat = (lastVisit && typeof lastVisit.latitude === 'number') ? lastVisit.latitude : client.latitude;
       const lng = (lastVisit && typeof lastVisit.longitude === 'number') ? lastVisit.longitude : client.longitude;
 
-      if (lat && lng && !isNaN(lat) && !isNaN(lng)) {
+      const isValidCoord = (la: unknown, lo: unknown): la is number =>
+        typeof la === 'number' && typeof lo === 'number' &&
+        Number.isFinite(la) && Number.isFinite(lo) &&
+        Math.abs(la) <= 90 && Math.abs(lo) <= 180 &&
+        !(la === 0 && lo === 0);
+
+      if (isValidCoord(lat, lng)) {
+        presentSupIds.add(client.supervisorId);
         const color = supervisorColorById.get(client.supervisorId) || '#64748b';
         const layer: L.CircleMarker | L.Marker = useFastMarkers
           ? L.circleMarker([lat, lng], {
@@ -197,20 +215,25 @@ export const VisitsMap: React.FC<VisitsMapProps> = ({ clients, visits, superviso
       }
     }
 
-    const boundsKey = `${markerCount}:${clients[0]?.id || ''}:${clients[clients.length - 1]?.id || ''}`;
+    setVisibleSupervisorIds(Array.from(presentSupIds));
+    const boundsKey = markerCount > 0 ? `${markerCount}:${bounds.toBBoxString()}` : '';
     if (markerCount > 0 && lastBoundsKeyRef.current !== boundsKey) {
       lastBoundsKeyRef.current = boundsKey;
       map.fitBounds(bounds, { padding: [50, 50], maxZoom: 16 });
     }
   }, [clients, lastVisitByClientId, supervisorsById, supervisorColorById, financierasById]);
 
+  const legendSupervisors = visibleSupervisorIds.length > 0
+    ? supervisors.filter(s => visibleSupervisorIds.includes(s.id))
+    : supervisors;
+
   return (
     <div className="relative w-full h-full rounded-xl overflow-hidden border border-slate-200 shadow-sm z-0">
       <div ref={mapContainerRef} className="w-full h-full" />
-      <div className="absolute bottom-4 left-4 bg-white/95 backdrop-blur-sm p-3 rounded-lg shadow-lg z-[1000] text-sm pointer-events-none border border-slate-100 max-h-60 overflow-y-auto">
+      <div className="absolute bottom-4 left-4 bg-white/95 backdrop-blur-sm p-3 rounded-lg shadow-lg z-[1000] text-sm pointer-events-auto border border-slate-100 max-h-60 overflow-y-auto">
         <p className="font-bold text-slate-800 mb-2">Leyenda de Supervisores</p>
         <div className="space-y-1">
-          {supervisors.map((s) => (
+          {legendSupervisors.map((s) => (
             <div key={s.id} className="flex items-center gap-2">
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="16" height="16" fill={supervisorColorById.get(s.id) || '#64748b'} stroke="none">
                 <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"></path>

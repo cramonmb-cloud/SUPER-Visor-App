@@ -18,6 +18,7 @@ export const PinPad: React.FC<PinPadProps> = ({ onSuccess, title = "Ingrese PIN"
   const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
   const [isIOS, setIsIOS] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const isSubmittingRef = useRef(false);
 
   useEffect(() => {
     const handler = (e: any) => {
@@ -41,17 +42,28 @@ export const PinPad: React.FC<PinPadProps> = ({ onSuccess, title = "Ingrese PIN"
     };
   }, []);
 
+  useEffect(() => {
+    if (!isSubmitting && localError) {
+      inputRef.current?.focus();
+    }
+  }, [isSubmitting, localError]);
+
   const handleInstallClick = async () => {
     if (!deferredPrompt) return;
-    deferredPrompt.prompt();
-    const { outcome } = await deferredPrompt.userChoice;
-    if (outcome === 'accepted') {
+    try {
+      deferredPrompt.prompt();
+      const { outcome } = await deferredPrompt.userChoice;
+      if (outcome === 'accepted') {
+        setDeferredPrompt(null);
+      }
+    } catch {
       setDeferredPrompt(null);
     }
   };
 
   const submitPin = async (code: string) => {
-    if (code.length !== 4 || isSubmitting) return;
+    if (code.length !== 4 || isSubmittingRef.current) return;
+    isSubmittingRef.current = true;
     setIsSubmitting(true);
     setLocalError(null);
     try {
@@ -59,9 +71,12 @@ export const PinPad: React.FC<PinPadProps> = ({ onSuccess, title = "Ingrese PIN"
       if (result === false) {
         setLocalError('PIN inválido. Intenta de nuevo.');
         setPin('');
-        setTimeout(() => inputRef.current?.focus(), 50);
       }
+    } catch {
+      setLocalError('Error de conexión. Intenta de nuevo.');
+      setPin('');
     } finally {
+      isSubmittingRef.current = false;
       setIsSubmitting(false);
     }
   };
@@ -111,19 +126,18 @@ export const PinPad: React.FC<PinPadProps> = ({ onSuccess, title = "Ingrese PIN"
         <div className="relative w-full">
           <input
             ref={inputRef}
-            type="tel"
+            type={showPin ? 'text' : 'password'}
             inputMode="numeric"
             pattern="[0-9]*"
             maxLength={4}
             autoFocus
-            autoComplete="one-time-code"
+            autoComplete="off"
             enterKeyHint="go"
             disabled={isSubmitting}
             value={pin}
             onChange={handleChange}
             placeholder="••••"
             aria-label="Código de acceso de 4 dígitos"
-            style={showPin ? undefined : ({ WebkitTextSecurity: 'disc' } as React.CSSProperties)}
             className={`w-full h-24 rounded-2xl border-2 bg-slate-50 text-center text-5xl font-black tracking-[0.45em] pl-[0.45em] pr-12 text-slate-900 placeholder:text-slate-300 outline-none transition-all shadow-inner ${
               activeError
                 ? 'border-red-400 focus:border-red-500 focus:ring-4 focus:ring-red-100'

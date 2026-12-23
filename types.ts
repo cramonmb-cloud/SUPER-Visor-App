@@ -74,6 +74,8 @@ export interface Financiera {
   maxClientAsAval?: number; // NEW: Maximum registrations a client can have as an aval
   birthdayPetUrl?: string; // NEW: Image URL for birthday mascot per Financiera
   cycleStartDay?: number; // NEW: Day of week to start/open the new cycle (0=Dom, 1=Lun, 2=Mar, 3=Mié, 4=Jue, 5=Vie, 6=Sáb). Default: 6 (Sábado)
+  qrPrefix?: string; // Independent QR prefix per financiera
+  qrNextSequence?: string; // Independent next QR numeric sequence per financiera
 }
 
 export interface Guarantee {
@@ -129,6 +131,11 @@ export interface Client {
   isManuallyApproved?: boolean; // NEW: Manually authorized as complete by Admin or Viewer
   manuallyApprovedBy?: string; // NEW: Who authorized the client
   manuallyApprovedAt?: number; // NEW: Timestamp when authorization happened
+  reactivatedAt?: number; // Timestamp when an archived client was reactivated (preserves original registeredAt)
+  reactivatedWeekId?: string; // Active week assigned when unarchived
+  movedFromWeekId?: string; // Audit trail when moved across weeks
+  previousSupervisorId?: string; // Audit trail when reassigned across supervisors
+  gpsPending?: boolean; // True when saved indoors without GPS lock
   nameNormalized?: string; // Normalized accent-free uppercase name for fast search
   searchTokens?: string[]; // Indexed tokens for fast server-side array-contains search
 }

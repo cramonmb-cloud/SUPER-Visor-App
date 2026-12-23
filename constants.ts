@@ -22,41 +22,63 @@ export const buildSearchTokens = (input: {
   avalName?: string;
   avales?: Array<{ name?: string; cellphone?: string }>;
 }): string[] => {
-  const tokens = new Set<string>();
-  const addTextTokens = (text?: string, addPrefixes = true) => {
+  const MAX_TOKENS = 80;
+  const reserved = new Set<string>();
+  if (input.id) {
+    const idNorm = input.id.trim().toUpperCase();
+    if (idNorm) reserved.add(idNorm);
+  }
+  if (input.cellphone) {
+    const digits = input.cellphone.replace(/\D/g, '');
+    if (digits.length >= 4) reserved.add(digits);
+  }
+  if (Array.isArray(input.avales)) {
+    for (const a of input.avales) {
+      if (a?.cellphone) {
+        const aDigits = a.cellphone.replace(/\D/g, '');
+        if (aDigits.length >= 4 && reserved.size < 10) reserved.add(aDigits);
+      }
+    }
+  }
+
+  const tokens = new Set<string>(reserved);
+  const addTextTokens = (text?: string, addPrefixes = true, maxCap = MAX_TOKENS) => {
     const norm = normalizePersonName(text);
-    if (!norm) return;
+    if (!norm || tokens.size >= maxCap) return;
     if (norm.length >= 2) tokens.add(norm);
     const words = norm.split(/\s+/).filter(w => w.length >= 2);
     for (const word of words) {
+      if (tokens.size >= maxCap) break;
       tokens.add(word);
       if (addPrefixes) {
         const maxPrefix = Math.min(word.length, 10);
         for (let len = 3; len < maxPrefix; len++) {
+          if (tokens.size >= maxCap) break;
           tokens.add(word.slice(0, len));
         }
       }
-      if (tokens.size >= 80) break;
     }
   };
 
-  if (input.id) {
-    const idNorm = input.id.trim().toUpperCase();
-    if (idNorm) tokens.add(idNorm);
-  }
-  addTextTokens(input.name, true);
-  if (input.cellphone) {
-    const digits = input.cellphone.replace(/\D/g, '');
-    if (digits.length >= 4) tokens.add(digits);
-  }
-  if (input.avalName) addTextTokens(input.avalName, false);
+  // Prioritize client name (with prefixes), then avales, then address words in remaining space
+  addTextTokens(input.name, true, 56);
+  if (input.avalName) addTextTokens(input.avalName, false, 72);
   if (Array.isArray(input.avales)) {
     for (const a of input.avales) {
-      if (a?.name) addTextTokens(a.name, false);
-      if (tokens.size >= 80) break;
+      if (a?.name) addTextTokens(a.name, false, 72);
+      if (tokens.size >= 72) break;
     }
   }
-  return Array.from(tokens).slice(0, 80);
+  if (input.address) {
+    const addrWords = normalizePersonName(input.address)
+      .split(/\s+/)
+      .filter(w => w.length >= 3 && !/^(CALLE|COL|COLONIA|AV|AVENIDA|NUM|EXT|INT|MZ|LT|CP|SIN|DEL|LAS|LOS)$/.test(w));
+    for (const word of addrWords) {
+      if (tokens.size >= MAX_TOKENS) break;
+      tokens.add(word);
+    }
+  }
+  return Array.from(tokens).slice(0, MAX_TOKENS);
 };
 
 export const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
@@ -142,13 +164,14 @@ export const getClientLoanCycleIndexed = (
   const hasFinList = !!(client.financieraId && index.byFinAsc.has(client.financieraId));
   const finWeeks = hasFinList
     ? index.byFinAsc.get(client.financieraId!)!
-    : index.allSortedAsc;
+    : (client.financieraId ? [] : index.allSortedAsc);
   const idxMap = hasFinList
     ? index.indexInFinById.get(client.financieraId!)!
-    : index.indexInAllById;
+    : (client.financieraId ? new Map<string, number>() : index.indexInAllById);
 
-  const currentActiveWeek = (client.financieraId ? index.latestActiveByFin.get(client.financieraId) : index.latestActiveGlobal)
-    || finWeeks[finWeeks.length - 1];
+  const currentActiveWeek = client.financieraId
+    ? (index.latestActiveByFin.get(client.financieraId) || finWeeks[finWeeks.length - 1])
+    : (index.latestActiveGlobal || finWeeks[finWeeks.length - 1]);
 
   let elapsedWeeks = 1;
   let regWeekName: string | undefined;
