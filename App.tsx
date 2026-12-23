@@ -502,8 +502,8 @@ const App: React.FC = () => {
       }
   };
 
-  const handleLogin = async (pin: string) => {
-    if (pin === ADMIN_PIN) { setCurrentUser({ role: UserRole.ADMIN, name: SUPER_ADMIN_NAME }); return; }
+  const handleLogin = async (pin: string): Promise<boolean> => {
+    if (pin === ADMIN_PIN) { setCurrentUser({ role: UserRole.ADMIN, name: SUPER_ADMIN_NAME }); return true; }
     
     // First, check local loaded state
     let sys = appState.systemUsers.find(u => u.pin === pin);
@@ -532,7 +532,7 @@ const App: React.FC = () => {
     
     if (sys) { 
       setCurrentUser({ role: sys.role || UserRole.VIEWER, data: sys, name: sys.name }); 
-      return; 
+      return true; 
     }
     if (sup) {
       setCurrentUser({ role: UserRole.SUPERVISOR, data: sup, name: sup.name });
@@ -548,9 +548,9 @@ const App: React.FC = () => {
       } catch (e) {
         console.warn("Could not persist login metadata:", e);
       }
-      return;
+      return true;
     } 
-    alert("PIN Inválido");
+    return false;
   };
 
   // Funciones de Negocio (Iguales)
