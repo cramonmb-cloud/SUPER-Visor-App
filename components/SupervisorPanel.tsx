@@ -22,6 +22,10 @@ interface SupervisorPanelProps {
     onDeleteClient: (clientId: string) => Promise<void>;
     onFetchClient: (clientId: string) => Promise<Client | null>;
     onSearchClientsByName?: (query: string, financieraId?: string) => Promise<Client[]>;
+    onLoadAllSupervisorClients?: (force?: boolean) => Promise<void>;
+    isInitialLoadingClients?: boolean;
+    isLoadingAllClients?: boolean;
+    allClientsLoaded?: boolean;
     validQRs: Set<string>;
     settings: SystemSettings;
     currentWeek?: WorkWeek;
@@ -64,7 +68,7 @@ const compressImage = (file: File): Promise<File> => {
 };
 
 export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
-    supervisor, clients, visits, onRegisterClient, onRecordVisit, onUpdateAvalVisit, onUpdateClient, onDeleteClient, onFetchClient, onSearchClientsByName, validQRs, settings, currentWeek, allWeeks = [], allSupervisors = [], financieras = [], onUpdateSupervisorSelf
+    supervisor, clients, visits, onRegisterClient, onRecordVisit, onUpdateAvalVisit, onUpdateClient, onDeleteClient, onFetchClient, onSearchClientsByName, onLoadAllSupervisorClients, isInitialLoadingClients = false, isLoadingAllClients = false, allClientsLoaded = true, validQRs, settings, currentWeek, allWeeks = [], allSupervisors = [], financieras = [], onUpdateSupervisorSelf
 }) => {
     const [view, setView] = useState<'list' | 'scan' | 'aval_visit'>('list');
     const [targetAvalClient, setTargetAvalClient] = useState<Client | null>(null);
@@ -107,7 +111,20 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
     const [aval1SelectedClient, setAval1SelectedClient] = useState<Client | null>(null);
     const [aval2SelectedClient, setAval2SelectedClient] = useState<Client | null>(null);
     const [confirmedHomonymName, setConfirmedHomonymName] = useState<string | null>(null);
-    const [clientActivityFilter, setClientActivityFilter] = useState<'ALL' | 'ACTIVE' | 'INACTIVE' | 'ARCHIVED'>('ALL');
+    const [clientActivityFilter, setClientActivityFilter] = useState<'ACTIVE' | 'INACTIVE' | 'ARCHIVED' | 'ALL'>('ACTIVE');
+    const [tabLoadError, setTabLoadError] = useState<string | null>(null);
+
+    const handleSelectActivityTab = useCallback(async (tab: 'ACTIVE' | 'INACTIVE' | 'ARCHIVED' | 'ALL') => {
+        setClientActivityFilter(tab);
+        setTabLoadError(null);
+        if (tab !== 'ACTIVE' && onLoadAllSupervisorClients && !allClientsLoaded) {
+            try {
+                await onLoadAllSupervisorClients();
+            } catch {
+                setTabLoadError('No se pudo consultar la base de datos. Reintenta.');
+            }
+        }
+    }, [onLoadAllSupervisorClients, allClientsLoaded]);
 
     // Forms state
     const [clientName, setClientName] = useState('');
@@ -2761,38 +2778,86 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                         </div>
                     )}
 
-                    {/* FILTRO DE CICLO DE 13 SEMANAS + ARCHIVADOS */}
+                    {/* PESTAÑAS: ACTIVOS (inicial) -> INACTIVOS -> ARCHIVADOS -> TODOS (lazy load por pestaña) */}
                     <div className="grid grid-cols-4 bg-slate-100 p-1 rounded-2xl gap-1 shadow-inner">
                         <button
-                            onClick={() => setClientActivityFilter('ALL')}
-                            className={`py-2.5 px-1 rounded-xl font-black text-[8.5px] uppercase transition-all flex items-center justify-center gap-1 whitespace-nowrap ${clientActivityFilter === 'ALL' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
+                            onClick={() => handleSelectActivityTab('ACTIVE')}
+                            className={`py-2 px-1 rounded-xl font-black text-[9px] uppercase transition-all flex flex-col items-center justify-center gap-0.5 ${clientActivityFilter === 'ACTIVE' ? 'bg-emerald-600 text-white shadow-sm' : 'text-emerald-700 hover:text-emerald-900'}`}
                         >
-                            Todos ({supervisorClients.length})
+                            <span className="flex items-center gap-1">
+                                <span className={`w-1.5 h-1.5 rounded-full ${clientActivityFilter === 'ACTIVE' ? 'bg-emerald-200 animate-pulse' : 'bg-emerald-500'}`} />
+                                Activos
+                            </span>
+                            <span className={`text-[8px] font-bold ${clientActivityFilter === 'ACTIVE' ? 'text-emerald-100' : 'text-emerald-600/80'}`}>
+                                {isInitialLoadingClients ? '...' : `(${activeSupervisorClientsCount})`}
+                            </span>
                         </button>
                         <button
-                            onClick={() => setClientActivityFilter('ACTIVE')}
-                            className={`py-2.5 px-1 rounded-xl font-black text-[8.5px] uppercase transition-all flex items-center justify-center gap-1 whitespace-nowrap ${clientActivityFilter === 'ACTIVE' ? 'bg-emerald-600 text-white shadow-sm' : 'text-emerald-700 hover:text-emerald-900'}`}
+                            onClick={() => handleSelectActivityTab('INACTIVE')}
+                            className={`py-2 px-1 rounded-xl font-black text-[9px] uppercase transition-all flex flex-col items-center justify-center gap-0.5 ${clientActivityFilter === 'INACTIVE' ? 'bg-slate-800 text-white shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
                         >
-                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse flex-shrink-0" />
-                            Act ({activeSupervisorClientsCount})
+                            <span className="flex items-center gap-1">
+                                <Clock className="w-2.5 h-2.5 flex-shrink-0" />
+                                Inactivos
+                            </span>
+                            <span className={`text-[8px] font-bold ${clientActivityFilter === 'INACTIVE' ? 'text-slate-300' : 'text-slate-400'}`}>
+                                {allClientsLoaded ? `(${inactiveSupervisorClientsCount})` : (isLoadingAllClients && clientActivityFilter === 'INACTIVE' ? '...' : '—')}
+                            </span>
                         </button>
                         <button
-                            onClick={() => setClientActivityFilter('INACTIVE')}
-                            className={`py-2.5 px-1 rounded-xl font-black text-[8.5px] uppercase transition-all flex items-center justify-center gap-1 whitespace-nowrap ${clientActivityFilter === 'INACTIVE' ? 'bg-slate-800 text-white shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
+                            onClick={() => handleSelectActivityTab('ARCHIVED')}
+                            className={`py-2 px-1 rounded-xl font-black text-[9px] uppercase transition-all flex flex-col items-center justify-center gap-0.5 ${clientActivityFilter === 'ARCHIVED' ? 'bg-rose-600 text-white shadow-sm' : 'text-rose-700 hover:text-rose-900'}`}
                         >
-                            <Clock className="w-3 h-3 flex-shrink-0" />
-                            Inac ({inactiveSupervisorClientsCount})
+                            <span className="flex items-center gap-1">
+                                <Archive className="w-2.5 h-2.5 flex-shrink-0" />
+                                Archivados
+                            </span>
+                            <span className={`text-[8px] font-bold ${clientActivityFilter === 'ARCHIVED' ? 'text-rose-100' : 'text-rose-600/80'}`}>
+                                {allClientsLoaded ? `(${archivedSupervisorClients.length})` : (isLoadingAllClients && clientActivityFilter === 'ARCHIVED' ? '...' : '—')}
+                            </span>
                         </button>
                         <button
-                            onClick={() => setClientActivityFilter('ARCHIVED')}
-                            className={`py-2.5 px-1 rounded-xl font-black text-[8.5px] uppercase transition-all flex items-center justify-center gap-1 whitespace-nowrap ${clientActivityFilter === 'ARCHIVED' ? 'bg-rose-600 text-white shadow-sm' : 'text-rose-700 hover:text-rose-900'}`}
+                            onClick={() => handleSelectActivityTab('ALL')}
+                            className={`py-2 px-1 rounded-xl font-black text-[9px] uppercase transition-all flex flex-col items-center justify-center gap-0.5 ${clientActivityFilter === 'ALL' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
                         >
-                            <Archive className="w-3 h-3 flex-shrink-0" />
-                            Arch ({archivedSupervisorClients.length})
+                            <span>Todos</span>
+                            <span className="text-[8px] font-bold text-slate-400">
+                                {allClientsLoaded ? `(${supervisorClients.length})` : (isLoadingAllClients && clientActivityFilter === 'ALL' ? '...' : '—')}
+                            </span>
                         </button>
                     </div>
 
-                    {clientActivityFilter === 'ARCHIVED' ? (
+                    {(isInitialLoadingClients && clientActivityFilter === 'ACTIVE') || (isLoadingAllClients && clientActivityFilter !== 'ACTIVE') ? (
+                        <div className="p-12 bg-white rounded-3xl border border-slate-100 shadow-sm flex flex-col items-center justify-center gap-3 animate-in fade-in duration-200">
+                            <div className="relative">
+                                <div className="w-12 h-12 rounded-full bg-indigo-50 flex items-center justify-center">
+                                    <Loader2 className="w-6 h-6 text-indigo-600 animate-spin" />
+                                </div>
+                            </div>
+                            <p className="text-[11px] font-black text-slate-700 uppercase tracking-wider">
+                                Consultando base de datos...
+                            </p>
+                            <p className="text-[9px] font-bold text-slate-400 uppercase tracking-widest">
+                                {clientActivityFilter === 'ACTIVE'
+                                    ? 'Cargando clientes activos'
+                                    : clientActivityFilter === 'INACTIVE'
+                                        ? 'Cargando clientes inactivos'
+                                        : clientActivityFilter === 'ARCHIVED'
+                                            ? 'Cargando clientes archivados'
+                                            : 'Cargando todos tus clientes'}
+                            </p>
+                        </div>
+                    ) : tabLoadError && clientActivityFilter !== 'ACTIVE' ? (
+                        <div className="p-8 bg-rose-50 rounded-3xl border border-rose-200 text-center space-y-3">
+                            <p className="text-[10px] font-black text-rose-700 uppercase">{tabLoadError}</p>
+                            <button
+                                onClick={() => handleSelectActivityTab(clientActivityFilter)}
+                                className="px-4 py-2 bg-rose-600 text-white rounded-xl text-[10px] font-black uppercase inline-flex items-center gap-1.5"
+                            >
+                                <RefreshCw className="w-3.5 h-3.5" /> Reintentar
+                            </button>
+                        </div>
+                    ) : clientActivityFilter === 'ARCHIVED' ? (
                         <div className="space-y-3">
                             <h4 className="text-[10px] font-black text-rose-500 uppercase tracking-widest flex items-center gap-2 px-2">
                                 <Archive className="w-3 h-3" /> Clientes Archivados ({archivedSupervisorClients.length})
@@ -2807,19 +2872,27 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                         </div>
                     ) : (
                     <>
-                    {/* SEMANA ACTUAL */}
-                    <div className="space-y-3">
-                        <h4 className="text-[10px] font-black text-indigo-500 uppercase tracking-widest flex items-center gap-2 px-2">
-                            <Calendar className="w-3 h-3" /> Ciclo Actual ({currentWeek?.name || 'Cerrada'}) ({supervisorFinanciera?.name || 'S/F'})
-                        </h4>
-                        {currentWeekClients.length > 0 ? (
-                            currentWeekClients.map(renderClientCard)
-                        ) : (
-                            <div className="p-10 bg-slate-50 rounded-2xl border border-dashed border-slate-200 text-center">
-                                <p className="text-[9px] font-black text-slate-400 uppercase tracking-widest">Sin registros este ciclo</p>
-                            </div>
-                        )}
-                    </div>
+                    {/* SEMANA ACTUAL (oculta en pestaña Inactivos para mostrar directo el historial) */}
+                    {clientActivityFilter !== 'INACTIVE' && (
+                        <div className="space-y-3">
+                            <h4 className="text-[10px] font-black text-indigo-500 uppercase tracking-widest flex items-center gap-2 px-2">
+                                <Calendar className="w-3 h-3" /> Ciclo Actual ({currentWeek?.name || 'Cerrada'}) ({supervisorFinanciera?.name || 'S/F'})
+                            </h4>
+                            {currentWeekClients.length > 0 ? (
+                                currentWeekClients.map(renderClientCard)
+                            ) : (
+                                <div className="p-10 bg-slate-50 rounded-2xl border border-dashed border-slate-200 text-center">
+                                    <p className="text-[9px] font-black text-slate-400 uppercase tracking-widest">Sin registros este ciclo</p>
+                                </div>
+                            )}
+                        </div>
+                    )}
+
+                    {clientActivityFilter === 'INACTIVE' && pastWeeksGrouped.length === 0 && otherClients.length === 0 && (
+                        <div className="p-10 bg-slate-50 rounded-2xl border border-dashed border-slate-200 text-center">
+                            <p className="text-[9px] font-black text-slate-400 uppercase tracking-widest">No tienes clientes inactivos</p>
+                        </div>
+                    )}
 
                     {/* HISTÓRICO Y OTROS */}
                     {(pastWeeksGrouped.length > 0 || otherClients.length > 0) && (

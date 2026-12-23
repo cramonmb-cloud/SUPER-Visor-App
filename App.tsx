@@ -161,8 +161,11 @@ const App: React.FC = () => {
   const [appState, setAppState] = useState<AppState>(INITIAL_STATE);
   // Separate on-demand fetched clients so onSnapshot replacements NEVER erase search hits
   const [fetchedClients, setFetchedClients] = useState<Record<string, Client>>({});
-  // Separate supervisor-owned vs financiera streams so a supervisor ALWAYS receives 100% of her clients
+  // Active-window live supervisor stream (only last 13 weeks loaded upfront for speed!)
   const [ownSupClients, setOwnSupClients] = useState<Client[] | null>(null);
+  const [supInitialLoading, setSupInitialLoading] = useState(false);
+  const [supAllClientsLoaded, setSupAllClientsLoaded] = useState(false);
+  const [supAllClientsLoading, setSupAllClientsLoading] = useState(false);
   const [finStreamClients, setFinStreamClients] = useState<Client[]>([]);
   const [currentUser, setCurrentUser] = useState<CurrentUserContext | null>(null);
   const [showFooterModal, setShowFooterModal] = useState(false);
@@ -304,12 +307,33 @@ const App: React.FC = () => {
     };
   }, []);
 
+  // Compute last 13 weeks for supervisor's financiera (single-field `in` query — zero composite index needed!)
+  const supervisorActiveWeekIds = useMemo(() => {
+    if (currentUserRole !== UserRole.SUPERVISOR) return [] as string[];
+    const finWeeksDesc = appState.weeks
+      .filter(w => !currentUserFinId || w.financieraId === currentUserFinId)
+      .sort((a, b) => b.startDate - a.startDate);
+    const activeIdx = finWeeksDesc.findIndex(w => w.isActive);
+    const windowWeeks = activeIdx >= 0
+      ? finWeeksDesc.slice(activeIdx, activeIdx + 13)
+      : finWeeksDesc.slice(0, 13);
+    return windowWeeks.map(w => w.id).slice(0, 30);
+  }, [appState.weeks, currentUserRole, currentUserFinId]);
+  const supervisorActiveWeekIdsKey = supervisorActiveWeekIds.join('|');
+
+  // Reset full-history flag when user changes (logout or switch supervisor)
+  useEffect(() => {
+    setSupAllClientsLoaded(false);
+    setSupAllClientsLoading(false);
+  }, [currentUserRole, currentUserId, currentUserFinId]);
+
   // 2. Dynamic, Role-based Resource Listeners (Keyed by primitives so login metadata updates never re-subscribe!)
   useEffect(() => {
     if (!currentUserRole) {
       setOwnSupClients(null);
       setFinStreamClients([]);
       setFetchedClients({});
+      setSupInitialLoading(false);
       setAppState(p => ({
         ...p,
         clients: [],
@@ -323,28 +347,46 @@ const App: React.FC = () => {
     const oneYearAgo = Date.now() - (365 * 24 * 60 * 60 * 1000);
 
     if (currentUserRole === UserRole.SUPERVISOR) {
-      // A. Guaranteed stream of 100% of this supervisor's OWN clients (no limit, single-field auto-index).
-      // Fixes clients disappearing past 2,000 financiera docs or when financieraId differs!
-      const ownClientsQuery = query(
-        collection(db, 'clients'),
-        where('supervisorId', '==', currentUserId)
-      );
-      unsubs.push(onSnapshot(ownClientsQuery, (snap) => {
-        setOwnSupClients(snap.docs.map(d => ({ id: d.id, ...d.data() } as Client)));
-      }, (err) => console.error("Error listening to supervisor clients:", err)));
-
-      // B. Financiera stream (for renewal / coincidence / aval checks)
-      if (currentUserFinId) {
-        const finClientsQuery = query(
+      // Wait for weeks list so we subscribe directly to the 13-week ACTIVE window (no full historical download on login!)
+      if (!coreReady.weeks) {
+        setSupInitialLoading(true);
+      } else if (supervisorActiveWeekIds.length > 0) {
+        setSupInitialLoading(true);
+        const activeWindowQuery = query(
           collection(db, 'clients'),
-          where('financieraId', '==', currentUserFinId),
-          limit(2000)
+          where('weekId', 'in', supervisorActiveWeekIds)
         );
-        unsubs.push(onSnapshot(finClientsQuery, (snap) => {
-          setFinStreamClients(snap.docs.map(d => ({ id: d.id, ...d.data() } as Client)));
-        }, (err) => console.error("Error listening to financiera clients:", err)));
+        unsubs.push(onSnapshot(activeWindowQuery, (snap) => {
+          const docs = snap.docs
+            .map(d => ({ id: d.id, ...d.data() } as Client))
+            .filter(c => !currentUserFinId || !c.financieraId || c.financieraId === currentUserFinId);
+          setOwnSupClients(docs);
+          setSupInitialLoading(false);
+        }, (err) => {
+          console.error("Error listening to active window clients:", err);
+          setSupInitialLoading(false);
+        }));
+      } else {
+        // Fallback when financiera has 0 configured weeks
+        setSupInitialLoading(true);
+        const ownFallbackQuery = query(
+          collection(db, 'clients'),
+          where('supervisorId', '==', currentUserId)
+        );
+        unsubs.push(onSnapshot(ownFallbackQuery, (snap) => {
+          setOwnSupClients(snap.docs.map(d => ({ id: d.id, ...d.data() } as Client)));
+          setSupInitialLoading(false);
+          setSupAllClientsLoaded(true);
+        }, (err) => {
+          console.error("Error listening to supervisor clients:", err);
+          setSupInitialLoading(false);
+        }));
+      }
 
-        // Stream QR batches corresponding to their company (bumped from 150 -> 500)
+      setFinStreamClients([]);
+
+      if (currentUserFinId) {
+        // Stream QR batches corresponding to their company
         const qrQuery = query(
           collection(db, 'qr_batches'),
           where('financieraId', '==', currentUserFinId),
@@ -356,8 +398,6 @@ const App: React.FC = () => {
             qrBatches: snap.docs.map(d => ({ id: d.id, ...d.data() } as QRCodeBatch))
           }));
         }, (err) => console.error("Error listening to supervisor qr_batches:", err)));
-      } else {
-        setFinStreamClients([]);
       }
 
       // Stream visits registered by this specific supervisor (single-field auto-index)
@@ -375,6 +415,7 @@ const App: React.FC = () => {
     } else {
       setOwnSupClients(null);
       setFinStreamClients([]);
+      setSupInitialLoading(false);
 
       // Admins and viewers stream global data with limits
       const clientsQuery = query(
@@ -416,7 +457,36 @@ const App: React.FC = () => {
     }
 
     return () => unsubs.forEach(f => f());
-  }, [currentUserRole, currentUserId, currentUserFinId]);
+  }, [currentUserRole, currentUserId, currentUserFinId, coreReady.weeks, supervisorActiveWeekIdsKey]);
+
+  // On-demand loader for Supervisor tabs: Inactivos, Archivados, Todos (single-field auto-index)
+  const loadAllSupervisorClients = useCallback(async (force = false): Promise<void> => {
+    if (currentUserRole !== UserRole.SUPERVISOR || !currentUserId) return;
+    if ((supAllClientsLoaded && !force) || supAllClientsLoading) return;
+    setSupAllClientsLoading(true);
+    try {
+      const snap = await getDocs(query(
+        collection(db, 'clients'),
+        where('supervisorId', '==', currentUserId)
+      ));
+      const allDocs = snap.docs.map(d => ({ id: d.id, ...d.data() } as Client));
+      if (allDocs.length > 0) {
+        setFetchedClients(prev => {
+          const next = { ...prev };
+          for (const c of allDocs) {
+            next[c.id] = c;
+          }
+          return next;
+        });
+      }
+      setSupAllClientsLoaded(true);
+    } catch (err) {
+      console.error("Error loading all supervisor clients:", err);
+      throw err;
+    } finally {
+      setSupAllClientsLoading(false);
+    }
+  }, [currentUserRole, currentUserId, supAllClientsLoaded, supAllClientsLoading]);
 
   // Merge live snapshots + on-demand fetched clients so snapshots NEVER wipe global search hits
   const mergedClients = useMemo(() => {
@@ -1719,6 +1789,10 @@ const App: React.FC = () => {
                   onDeleteClient={deleteClient}
                   onFetchClient={fetchClientById}
                   onSearchClientsByName={searchClientsByName}
+                  onLoadAllSupervisorClients={loadAllSupervisorClients}
+                  isInitialLoadingClients={supInitialLoading}
+                  isLoadingAllClients={supAllClientsLoading}
+                  allClientsLoaded={supAllClientsLoaded}
                   validQRs={validQRs} 
                   settings={appState.settings} 
                   currentWeek={supervisorActiveWeek} 
