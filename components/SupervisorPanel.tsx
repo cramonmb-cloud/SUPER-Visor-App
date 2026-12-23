@@ -2369,196 +2369,265 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
         setIsRenewalMode(true);
     };
 
+    // Original card design preserved in git commit be8b1d8 (restore on "REGRESA ORIGINAL")
     const renderClientCard = (client: Client) => {
-        // Determine if client is editable
-        // Now controlled by specific permission. If permission granted, can edit any client.
         const canEdit = supervisor.canEditClients;
         const canArchive = supervisor.canArchiveClients;
+        const cycle = clientCycleById.get(client.id) || getClientLoanCycleIndexed(client, weeksIndex);
+        const clientFin = client.financieraId ? financierasById.get(client.financieraId) : undefined;
+        const completion = checkClientCompleteness(client, clientFin);
+        const isVisitedThisWeek = visitedInCurrentWeekSet.has(client.id);
+        const avalList = (client.avales && client.avales.length > 0)
+            ? client.avales
+            : [{
+                name: client.avalName,
+                visitTimestamp: client.avalVisitTimestamp,
+                facadeUrl: client.avalFacadeUrl,
+                photoUrl: client.avalPhotoUrl,
+                guarantees: []
+            }];
+        const primaryAvalName = client.avalName || client.avales?.[0]?.name || 'Sin Aval';
+        const primaryAvalPhone = client.avalCellphone || client.avales?.[0]?.cellphone || '';
+        const primaryAvalAddress = client.avalAddress || client.avales?.[0]?.address || '';
+
+        const hasPartialProgress = Boolean(
+            client.clientPhotoUrl ||
+            client.facadeUrl ||
+            (client.guarantees && client.guarantees.length > 0) ||
+            client.avalName ||
+            (client.avales && client.avales.length > 0) ||
+            client.avalFacadeUrl ||
+            client.avalPhotoUrl ||
+            client.avalVisitTimestamp ||
+            isVisitedThisWeek
+        );
+
+        const accentClass = client.isArchived
+            ? 'border-l-rose-400'
+            : completion.isComplete
+                ? 'border-l-emerald-500'
+                : hasPartialProgress
+                    ? 'border-l-amber-400'
+                    : 'border-l-slate-300';
+
+        const formattedAmount = typeof client.creditAmount === 'number'
+            ? client.creditAmount.toLocaleString('es-MX')
+            : (client.creditAmount || '0');
+
+        const compactCycleText = cycle.isActive
+            ? `SEM ${cycle.elapsedWeeks}/${cycle.totalWeeks}`
+            : `+${cycle.totalWeeks} SEM`;
 
         return (
             <div
                 key={client.id}
                 onClick={() => setSelectedClientHistory(client)}
-                className="bg-white p-5 rounded-2xl border border-slate-100 shadow-sm flex flex-col gap-4 animate-in fade-in slide-in-from-bottom-2 active:bg-slate-50/50 hover:border-slate-200/80 hover:shadow-md transition-all cursor-pointer relative group"
+                className={`bg-white rounded-2xl border border-slate-200/80 border-l-4 ${accentClass} shadow-xs hover:shadow-md hover:border-slate-300 active:bg-slate-50/70 transition-all cursor-pointer relative group overflow-visible ${client.isArchived ? 'opacity-90' : ''}`}
             >
-                {/* TOP HEADER ROW: Photo, Name, and Badges */}
-                <div className="flex justify-between items-start gap-2">
-                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                {/* BAND 1: Photo aligned tightly with Name/Amount + ID/Status row (zero empty column below photo) */}
+                <div className="px-3 py-2.5 flex items-center gap-2.5">
+                    <div className="relative flex-shrink-0">
                         {client.clientPhotoUrl ? (
-                            <div className="w-12 h-12 rounded-xl overflow-hidden border border-slate-100 flex-shrink-0 shadow-sm">
+                            <div className="w-11 h-11 rounded-xl overflow-hidden border border-slate-200/70 shadow-xs">
                                 <CachedImage src={client.clientPhotoUrl} className="w-full h-full object-cover" />
                             </div>
                         ) : (
-                            <div className="w-12 h-12 rounded-xl border border-dashed border-slate-200 bg-slate-50 flex items-center justify-center flex-shrink-0 text-slate-300">
-                                <User className="w-6 h-6" />
+                            <div className="w-11 h-11 rounded-xl border border-dashed border-slate-200 bg-slate-50 flex items-center justify-center text-slate-300">
+                                <User className="w-5 h-5" />
                             </div>
                         )}
-                        <div className="flex-1 min-w-0">
-                            <h3 className="font-black text-slate-800 uppercase text-sm flex items-center gap-1.5 truncate">
-                                {client.name}
-                                {visitedInCurrentWeekSet.has(client.id) && (
-                                    <CheckCircle className="w-4 h-4 text-green-500 flex-shrink-0" />
-                                )}
-                            </h3>
-                            <p className="text-[9px] text-slate-400 font-mono font-bold uppercase flex items-center gap-1.5 flex-wrap">
-                                <span>{client.id}</span>
-                                {client.isArchived && (
-                                    <span className="px-1.5 py-0.5 bg-red-100 text-red-600 rounded border border-red-200 text-[7.5px] font-black">
-                                        ARCHIVADO
-                                    </span>
-                                )}
-                                {client.supervisorId !== supervisor.id && (
-                                    <span className="text-indigo-500">• {supervisorsById.get(client.supervisorId)?.name?.split(' ')[0] || 'OTRA SUP.'}</span>
-                                )}
-                            </p>
-                        </div>
+                        {isVisitedThisWeek && (
+                            <span
+                                className="absolute -bottom-1 -right-1 w-4 h-4 rounded-full bg-emerald-500 text-white border-2 border-white flex items-center justify-center shadow-xs"
+                                title="Visitado esta semana"
+                            >
+                                <Check className="w-2.5 h-2.5 stroke-[3]" />
+                            </span>
+                        )}
                     </div>
 
-                    {/* STATUS AND COMPLETENESS BADGES */}
-                    <div className="flex-shrink-0 flex flex-col items-end gap-1">
-                        {(() => {
-                            const cycle = clientCycleById.get(client.id) || getClientLoanCycleIndexed(client, weeksIndex);
-                            return cycle.isActive ? (
-                                <span className="flex items-center gap-1 text-[8px] font-black text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full uppercase">
-                                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                                    {cycle.cycleLabel}
-                                </span>
-                            ) : (
-                                <span className="flex items-center gap-1 text-[8px] font-black text-slate-500 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-full uppercase">
-                                    <Clock className="w-2.5 h-2.5 text-slate-400" />
-                                    {cycle.cycleLabel}
-                                </span>
-                            );
-                        })()}
+                    <div className="flex-1 min-w-0 flex flex-col justify-center gap-1">
+                        {/* Name + Amount */}
+                        <div className="flex items-center justify-between gap-2">
+                            <h3 className="font-black text-slate-900 uppercase text-[13px] leading-tight truncate">
+                                {client.name}
+                            </h3>
+                            <span className="flex-shrink-0 inline-flex items-center text-[11.5px] font-black tabular-nums text-indigo-700 bg-indigo-50 border border-indigo-100 px-2 py-0.5 rounded-lg">
+                                ${formattedAmount}
+                            </span>
+                        </div>
 
-                        {(() => {
-                            const clientFin = client.financieraId ? financierasById.get(client.financieraId) : undefined;
-                            const completion = checkClientCompleteness(client, clientFin);
-                            return completion.isComplete ? (
-                                <span className="flex items-center gap-1 text-[8px] font-black text-green-700 bg-green-50 border border-green-200 px-2 py-0.5 rounded-full uppercase">
-                                    <CheckCircle className="w-2.5 h-2.5" /> COMPLETO
+                        {/* QR ID + Status chips packed neatly on one line matching photo height */}
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-[9px] font-mono font-bold text-slate-500 uppercase tracking-tight">
+                                {client.id}
+                            </span>
+                            <span className="text-slate-300 text-[9px]">•</span>
+                            {cycle.isActive ? (
+                                <span
+                                    title={cycle.cycleLabel}
+                                    className="inline-flex items-center gap-1 text-[8px] font-black text-emerald-700 bg-emerald-50 border border-emerald-200/80 px-1.5 py-0.5 rounded uppercase leading-none"
+                                >
+                                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                                    {compactCycleText}
                                 </span>
                             ) : (
-                                <div className="relative group/status flex justify-end">
-                                    <span className="flex items-center gap-1 text-[8px] font-black text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-full uppercase cursor-help">
-                                        <AlertTriangle className="w-2.5 h-2.5" /> INCOMPLETO
+                                <span
+                                    title={cycle.cycleLabel}
+                                    className="inline-flex items-center gap-1 text-[8px] font-black text-slate-500 bg-slate-100 border border-slate-200 px-1.5 py-0.5 rounded uppercase leading-none"
+                                >
+                                    {compactCycleText}
+                                </span>
+                            )}
+
+                            {completion.isComplete ? (
+                                <span className="inline-flex items-center gap-0.5 text-[8px] font-black text-emerald-700 bg-emerald-50 border border-emerald-200/80 px-1.5 py-0.5 rounded uppercase leading-none">
+                                    <CheckCircle className="w-2.5 h-2.5" /> Completo
+                                </span>
+                            ) : (
+                                <div className="relative group/status">
+                                    <span className="inline-flex items-center gap-0.5 text-[8px] font-black text-rose-700 bg-rose-50 border border-rose-200 px-1.5 py-0.5 rounded uppercase leading-none cursor-help">
+                                        <AlertTriangle className="w-2.5 h-2.5" /> Incompleto
                                     </span>
-                                    <div className="pointer-events-none absolute bottom-full right-0 mb-2 w-max max-w-xs bg-slate-950 text-white text-[10px] rounded-lg p-2.5 opacity-0 group-hover/status:opacity-100 transition-opacity z-50 text-left shadow-2xl">
+                                    <div className="pointer-events-none absolute bottom-full left-0 mb-2 w-max max-w-xs bg-slate-950 text-white text-[10px] rounded-lg p-2.5 opacity-0 group-hover/status:opacity-100 transition-opacity z-50 text-left shadow-2xl">
                                         <div className="font-black text-rose-400 mb-1 border-b border-slate-800 pb-1">FALTA INFORMACIÓN:</div>
                                         <ul className="list-disc pl-4 space-y-0.5 font-bold">
                                             {completion.missing.map((m, i) => <li key={i} className="uppercase">{m}</li>)}
                                         </ul>
                                     </div>
                                 </div>
-                            );
-                        })()}
+                            )}
+
+                            {client.isArchived && (
+                                <span className="px-1.5 py-0.5 bg-rose-100 text-rose-700 rounded text-[7.5px] font-black uppercase border border-rose-200 leading-none">
+                                    Archivado
+                                </span>
+                            )}
+                            {client.supervisorId !== supervisor.id && (
+                                <span className="px-1.5 py-0.5 bg-indigo-50 text-indigo-600 rounded text-[7.5px] font-black uppercase border border-indigo-100 leading-none">
+                                    {supervisorsById.get(client.supervisorId)?.name?.split(' ')[0] || 'Otra sup.'}
+                                </span>
+                            )}
+                        </div>
                     </div>
                 </div>
 
-                {/* DETAILS ROW (Monto & Celular) */}
-                <div className="grid grid-cols-2 gap-2 text-[10px] font-black uppercase text-slate-600">
-                    <span className="flex items-center justify-center gap-1.5 bg-indigo-50/50 text-indigo-600 px-2.5 py-1.5 rounded-xl border border-indigo-100/30">
-                        <DollarSign className="w-3.5 h-3.5" /> ${client.creditAmount}
-                    </span>
+                {/* BAND 2: Full-width Client Address + Phone row (no dead middle gap) */}
+                <div className="px-3 py-1.5 bg-slate-50/70 border-t border-slate-100 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0 flex-1 text-[9.5px]">
+                        <MapPin className="w-3 h-3 text-slate-400 flex-shrink-0" />
+                        <span className={`uppercase truncate ${client.address ? 'font-semibold text-slate-700' : 'italic text-slate-400'}`}>
+                            {client.address || 'Sin domicilio registrado'}
+                        </span>
+                    </div>
                     {client.cellphone ? (
-                        <a 
-                            href={`tel:${client.cellphone}`} 
-                            onClick={(e) => e.stopPropagation()} 
-                            className="flex items-center justify-center gap-1.5 bg-slate-50 text-slate-600 hover:bg-slate-100 hover:text-indigo-600 px-2.5 py-1.5 rounded-xl border border-slate-100 transition-colors"
+                        <a
+                            href={`tel:${client.cellphone}`}
+                            onClick={(e) => e.stopPropagation()}
+                            className="flex-shrink-0 inline-flex items-center gap-1 text-[9.5px] font-mono font-bold text-slate-700 hover:text-indigo-600 bg-white border border-slate-200/80 px-2 py-0.5 rounded-md shadow-2xs transition-colors"
                         >
-                            <Smartphone className="w-3.5 h-3.5" /> {client.cellphone}
+                            <Smartphone className="w-2.5 h-2.5 text-indigo-500" /> {client.cellphone}
                         </a>
                     ) : (
-                        <span className="flex items-center justify-center gap-1.5 bg-slate-50 text-slate-400 px-2.5 py-1.5 rounded-xl border border-slate-100">
-                            <Smartphone className="w-3.5 h-3.5" /> SIN TEL
-                        </span>
+                        <span className="flex-shrink-0 text-[8.5px] font-bold text-slate-400 uppercase">Sin tel</span>
                     )}
                 </div>
 
-                {/* AVAL DETAILS ROW & SUPERVISION BUTTONS */}
-                <div className="space-y-2">
-                    <div className="bg-blue-50/30 border border-blue-100/50 p-3 rounded-xl flex items-center justify-between text-[10px]">
-                        <div className="flex flex-col min-w-0 pr-2">
-                            <span className="text-[7.5px] text-blue-500 font-black uppercase tracking-wider">Aval Principal</span>
-                            <span className="font-bold text-slate-700 uppercase truncate">{client.avalName || 'Sin Aval'}</span>
+                {/* BAND 3: Full-width Aval Row + Address + Supervision Action Pills */}
+                <div className="px-3 py-2 bg-blue-50/30 border-t border-blue-100/60 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0 flex-1 text-[9.5px]">
+                            <span className="text-[7px] font-black text-blue-700 bg-blue-100/80 px-1.5 py-0.5 rounded uppercase flex-shrink-0 leading-none">
+                                Aval
+                            </span>
+                            <span className="font-bold text-slate-800 uppercase truncate">
+                                {primaryAvalName}
+                            </span>
                         </div>
-                        {client.avalCellphone ? (
-                            <a 
-                                href={`tel:${client.avalCellphone}`}
+                        {primaryAvalPhone ? (
+                            <a
+                                href={`tel:${primaryAvalPhone}`}
                                 onClick={(e) => e.stopPropagation()}
-                                className="flex items-center gap-1 text-blue-600 hover:text-blue-700 font-mono font-bold bg-blue-50/50 border border-blue-100/30 px-2 py-1 rounded-lg transition-colors"
+                                className="flex-shrink-0 inline-flex items-center gap-1 text-[9.5px] font-mono font-bold text-blue-700 hover:text-blue-900 bg-white border border-blue-200/70 px-2 py-0.5 rounded-md shadow-2xs transition-colors"
                             >
-                                <Phone className="w-3 h-3" /> {client.avalCellphone}
+                                <Phone className="w-2.5 h-2.5" /> {primaryAvalPhone}
                             </a>
                         ) : (
-                            <span className="text-slate-400 font-bold bg-slate-100 px-2 py-1 rounded-lg">
-                                N/A
-                            </span>
+                            <span className="flex-shrink-0 text-[8.5px] text-slate-400 font-bold uppercase">Sin tel</span>
                         )}
                     </div>
 
-                    {/* Botones para Supervisar Aval y sus Garantías */}
-                    <div className="flex flex-wrap gap-2">
-                        {(client.avales && client.avales.length > 0 ? client.avales : [{ 
-                            name: client.avalName, 
-                            visitTimestamp: client.avalVisitTimestamp, 
-                            facadeUrl: client.avalFacadeUrl, 
-                            photoUrl: client.avalPhotoUrl,
-                            guarantees: []
-                        }]).map((aval, idx) => {
+                    {primaryAvalAddress && (
+                        <div className="flex items-center gap-1.5 text-[9px] text-slate-600 min-w-0">
+                            <MapPin className="w-2.5 h-2.5 text-blue-400 flex-shrink-0" />
+                            <span className="uppercase font-medium truncate">
+                                {primaryAvalAddress}
+                            </span>
+                        </div>
+                    )}
+
+                    <div className="flex flex-wrap gap-1.5 pt-0.5">
+                        {avalList.map((aval, idx) => {
                             const isVisited = !!aval.visitTimestamp;
                             const isPartiallyDone = !isVisited && (!!aval.facadeUrl || !!aval.photoUrl || (aval.guarantees && aval.guarantees.length > 0));
                             const avalLabel = aval.name ? aval.name.split(' ')[0] : `Aval ${idx + 1}`;
-                            
                             return (
-                                <button 
+                                <button
                                     key={idx}
                                     type="button"
-                                    onClick={(e) => { 
-                                        e.stopPropagation(); 
-                                        setTargetAvalClient(client); 
-                                        setSelectedAvalIndex(idx); 
-                                        setView('aval_visit'); 
+                                    onClick={(e) => {
+                                        e.stopPropagation();
+                                        setTargetAvalClient(client);
+                                        setSelectedAvalIndex(idx);
+                                        setView('aval_visit');
                                     }}
-                                    className={`flex-1 min-w-[120px] py-2 px-3 rounded-xl font-black text-[9px] uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 shadow-xs active:scale-95 border ${
-                                      isVisited ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 
-                                      isPartiallyDone ? 'bg-amber-50 text-amber-700 border-amber-300' :
-                                      'bg-blue-600 hover:bg-blue-700 text-white border-blue-600 shadow-sm'
+                                    className={`flex-1 min-w-[100px] py-1.5 px-2.5 rounded-lg font-black text-[8.5px] uppercase tracking-wide transition-all flex items-center justify-center gap-1 active:scale-95 border ${
+                                        isVisited
+                                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                                            : isPartiallyDone
+                                                ? 'bg-amber-50 text-amber-700 border-amber-300 hover:bg-amber-100'
+                                                : 'bg-blue-600 hover:bg-blue-700 text-white border-blue-600 shadow-xs'
                                     }`}
                                 >
-                                    {isVisited ? <CheckCircle className="w-3.5 h-3.5 text-emerald-600" /> : isPartiallyDone ? <AlertTriangle className="w-3.5 h-3.5 text-amber-500 animate-pulse" /> : <UserCheck className="w-3.5 h-3.5" />}
-                                    {isVisited ? `${avalLabel} - Listo` : isPartiallyDone ? `${avalLabel} - Pendiente` : `Supervisar ${avalLabel}`}
+                                    {isVisited ? (
+                                        <CheckCircle className="w-3 h-3 text-emerald-600 flex-shrink-0" />
+                                    ) : isPartiallyDone ? (
+                                        <AlertTriangle className="w-3 h-3 text-amber-500 animate-pulse flex-shrink-0" />
+                                    ) : (
+                                        <UserCheck className="w-3 h-3 flex-shrink-0" />
+                                    )}
+                                    <span className="truncate">
+                                        {isVisited ? `${avalLabel} · Listo` : isPartiallyDone ? `${avalLabel} · Pend.` : `Sup. ${avalLabel}`}
+                                    </span>
                                 </button>
                             );
                         })}
                     </div>
                 </div>
 
-                {/* BOTTOM TOOLBAR: MAPS, HISTORIAL, AND ACTIONS */}
-                <div className="flex items-center justify-between pt-3 border-t border-slate-100">
-                    {/* Maps & Historial */}
-                    <div className="flex items-center gap-3">
+                {/* BAND 4: Slim Unified Footer Actions */}
+                <div className="px-3 py-1.5 border-t border-slate-100 flex items-center justify-between gap-2 bg-white rounded-b-2xl">
+                    <div className="flex items-center gap-2 min-w-0">
                         {client.latitude && (
                             <a
                                 href={`https://www.google.com/maps/search/?api=1&query=${client.latitude},${client.longitude}`}
                                 target="_blank"
                                 onClick={(e) => e.stopPropagation()}
-                                className="p-2 bg-slate-50 hover:bg-slate-100 border border-slate-200/50 rounded-xl text-slate-500 hover:text-indigo-600 transition-colors"
+                                className="inline-flex items-center gap-1 px-2 py-1 bg-slate-50 hover:bg-indigo-50 border border-slate-200/70 rounded-lg text-[8.5px] font-black uppercase text-slate-600 hover:text-indigo-600 transition-colors"
                                 title="Ver en GPS"
                             >
-                                <MapIcon className="w-4 h-4" />
+                                <MapIcon className="w-3 h-3" /> GPS
                             </a>
                         )}
-                        <div className="flex items-center gap-1.5 text-[9px] font-black text-indigo-500 uppercase tracking-tight">
-                            <History className="w-3.5 h-3.5" /> Ver Historial
-                        </div>
+                        <span className="inline-flex items-center gap-1 text-[8.5px] font-black text-indigo-500 uppercase tracking-tight">
+                            <History className="w-3 h-3" /> Historial
+                        </span>
                     </div>
 
-                    {/* Toolbar Actions */}
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1">
                         <button
                             onClick={(e) => { e.stopPropagation(); setClientComments(client.comments || ''); setShowCommentsModal(client); }}
-                            className="p-2 bg-amber-50 text-amber-600 hover:bg-amber-100 hover:text-amber-700 border border-amber-200/30 rounded-xl transition-colors"
+                            className="p-1.5 bg-amber-50 text-amber-600 hover:bg-amber-100 border border-amber-200/50 rounded-lg transition-colors"
                             title="Comentarios"
                         >
                             <MessageSquare className="w-3.5 h-3.5" />
@@ -2567,7 +2636,7 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                         {canEdit && (
                             <button
                                 onClick={(e) => { e.stopPropagation(); openEditModal(client); }}
-                                className="p-2 bg-indigo-50 text-indigo-600 hover:bg-indigo-100 hover:text-indigo-700 border border-indigo-200/30 rounded-xl transition-colors"
+                                className="p-1.5 bg-indigo-50 text-indigo-600 hover:bg-indigo-100 border border-indigo-200/50 rounded-lg transition-colors"
                                 title="Editar Cliente"
                             >
                                 <Pencil className="w-3.5 h-3.5" />
@@ -2578,16 +2647,16 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                             (canArchive || canEdit) && (
                                 <button
                                     onClick={(e) => { e.stopPropagation(); handleUnarchiveClient(client); }}
-                                    className="px-2.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl transition-colors flex items-center gap-1 text-[9px] font-black uppercase shadow-sm"
+                                    className="px-2 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg transition-colors flex items-center gap-1 text-[8.5px] font-black uppercase shadow-xs"
                                     title="Desarchivar y mover al ciclo actual"
                                 >
-                                    <RefreshCw className="w-3.5 h-3.5" /> Desarchivar
+                                    <RefreshCw className="w-3 h-3" /> Desarchivar
                                 </button>
                             )
                         ) : canArchive && (
                             <button
                                 onClick={(e) => { e.stopPropagation(); confirmDeleteClient(client); }}
-                                className="p-2 bg-red-50 text-red-600 hover:bg-red-100 hover:text-red-700 border border-red-200/30 rounded-xl transition-colors"
+                                className="p-1.5 bg-rose-50 text-rose-600 hover:bg-rose-100 border border-rose-200/50 rounded-lg transition-colors"
                                 title="Archivar Cliente"
                             >
                                 <Archive className="w-3.5 h-3.5" />
