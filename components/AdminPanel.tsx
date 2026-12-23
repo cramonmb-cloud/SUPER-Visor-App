@@ -998,6 +998,20 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
       }
   };
 
+  const handleRestoreClient = (client: Client, closeModal = false) => {
+    const targetWeek = (client.financieraId ? weeksIndex.latestActiveByFin.get(client.financieraId) : undefined) || weeksIndex.latestActiveGlobal;
+    const msg = targetWeek
+      ? `¿Desarchivar a "${client.name}"?\n\nSe reactivará en la semana actual (${targetWeek.name}).`
+      : `¿Restaurar a "${client.name}"? Volverá a aparecer en la lista del supervisor.`;
+    if (!confirm(msg)) return;
+    const payload: Partial<Client> = {
+      isArchived: false,
+      ...(targetWeek ? { weekId: targetWeek.id, registeredAt: Date.now() } : {})
+    };
+    onUpdateClient(client.id, payload);
+    if (closeModal) setSelectedClientForDetails(null);
+  };
+
   const handleUnlinkClientFromGuarantor = async (clientId: string, avalName: string) => {
     const client = data.clients.find(c => c.id === clientId);
     if (!client) return;
@@ -2689,9 +2703,9 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
                                                 )}
                                                 {(isSuperAdmin || isViewer) && client.isArchived && (
                                                     <button 
-                                                        onClick={() => { if(confirm("¿Restaurar cliente? Volverá a aparecer en la lista del supervisor.")) onUpdateClient(client.id, { isArchived: false }); }} 
+                                                        onClick={() => handleRestoreClient(client)} 
                                                         className="p-2 text-emerald-600 bg-emerald-50 rounded-full hover:bg-emerald-100 transition-colors shadow-sm" 
-                                                        title="Restaurar Cliente"
+                                                        title="Desarchivar y activar en ciclo actual"
                                                     >
                                                         <RefreshCw className="w-4 h-4"/>
                                                     </button>
@@ -4712,9 +4726,9 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
                 <div className="flex items-center gap-3">
                   {(isSuperAdmin || isViewer) && !isEditingClient && selectedClientForDetails.isArchived && (
                       <button 
-                          onClick={() => { if(confirm("¿Restaurar cliente?")) onUpdateClient(selectedClientForDetails.id, { isArchived: false }); setSelectedClientForDetails(null); }} 
+                          onClick={() => handleRestoreClient(selectedClientForDetails, true)} 
                           className="p-3 bg-emerald-500 hover:bg-emerald-600 text-white rounded-full transition-all active:scale-90 shadow-lg"
-                          title="Restaurar Cliente"
+                          title="Desarchivar y activar en ciclo actual"
                       >
                           <RefreshCw className="w-6 h-6" />
                       </button>

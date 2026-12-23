@@ -1340,9 +1340,16 @@ const App: React.FC = () => {
 
   const updateClient = async (clientId: string, data: Partial<Client>) => {
     if (currentUser?.role === UserRole.SUPERVISOR) {
-        // Check if supervisor has permission
+        // Check if supervisor has permission (allow archive/unarchive when canArchiveClients is granted)
         const sup = currentUser.data as Supervisor;
-        if (!sup.canEditClients) {
+        const keys = Object.keys(data);
+        const isArchiveToggleOnly =
+            keys.includes('isArchived') &&
+            keys.every(k => k === 'isArchived' || (data.isArchived === false && (k === 'weekId' || k === 'registeredAt')));
+        const allowed = isArchiveToggleOnly
+            ? Boolean(sup.canArchiveClients || sup.canEditClients)
+            : Boolean(sup.canEditClients);
+        if (!allowed) {
             alert("No tienes permiso para editar clientes. Contacta a un administrador.");
             return;
         }

@@ -107,7 +107,7 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
     const [aval1SelectedClient, setAval1SelectedClient] = useState<Client | null>(null);
     const [aval2SelectedClient, setAval2SelectedClient] = useState<Client | null>(null);
     const [confirmedHomonymName, setConfirmedHomonymName] = useState<string | null>(null);
-    const [clientActivityFilter, setClientActivityFilter] = useState<'ALL' | 'ACTIVE' | 'INACTIVE'>('ALL');
+    const [clientActivityFilter, setClientActivityFilter] = useState<'ALL' | 'ACTIVE' | 'INACTIVE' | 'ARCHIVED'>('ALL');
 
     // Forms state
     const [clientName, setClientName] = useState('');
@@ -786,6 +786,13 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
         [clients, supervisor.id]
     );
 
+    const archivedSupervisorClients = useMemo(
+        () => clients
+            .filter(c => c.supervisorId === supervisor.id && !!c.isArchived)
+            .sort((a, b) => (b.registeredAt || 0) - (a.registeredAt || 0)),
+        [clients, supervisor.id]
+    );
+
     // Clients from the same financiera for renewal search
     const financieraClients = useMemo(() => clients.filter(c =>
         c.financieraId === supervisor.financieraId &&
@@ -889,6 +896,7 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
     }, [supervisorClients, weeksIndex]);
 
     const filteredSupervisorClients = useMemo(() => {
+        if (clientActivityFilter === 'ARCHIVED') return [];
         return supervisorClients.filter(c => {
             if (clientActivityFilter === 'ALL') return true;
             const cycle = clientCycleById.get(c.id) || getClientLoanCycleIndexed(c, weeksIndex);
@@ -896,26 +904,28 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
         });
     }, [supervisorClients, clientActivityFilter, clientCycleById, weeksIndex]);
 
-    // Direct search across ALL supervisor clients (and matching financiera clients) regardless of week
+    // Direct search across ALL supervisor clients (and archived when on ARCHIVED tab, or matching financiera clients)
     const portfolioSearchResults = useMemo(() => {
         const raw = portfolioSearch.trim();
         if (raw.length < 2) return [];
         const norm = normalizePersonName(raw);
         const upper = raw.toUpperCase();
         const digits = raw.replace(/\D/g, '');
-        const matchClient = (c: Client) => {
-            if (c.isArchived) return false;
+        const matchFields = (c: Client) => {
             if (norm && normalizePersonName(c.name).includes(norm)) return true;
             if (c.id.toUpperCase().includes(upper)) return true;
             if (c.address && norm && normalizePersonName(c.address).includes(norm)) return true;
             if (digits.length >= 4 && c.cellphone && c.cellphone.replace(/\D/g, '').includes(digits)) return true;
             return false;
         };
-        const ownHits = supervisorClients.filter(matchClient).sort((a, b) => (b.registeredAt || 0) - (a.registeredAt || 0));
+        if (clientActivityFilter === 'ARCHIVED') {
+            return archivedSupervisorClients.filter(matchFields);
+        }
+        const ownHits = supervisorClients.filter(matchFields).sort((a, b) => (b.registeredAt || 0) - (a.registeredAt || 0));
         const seen = new Set(ownHits.map(c => c.id));
-        const otherHits = financieraClients.filter(c => !seen.has(c.id) && matchClient(c)).slice(0, 15);
+        const otherHits = financieraClients.filter(c => !seen.has(c.id) && matchFields(c)).slice(0, 15);
         return [...ownHits, ...otherHits];
-    }, [portfolioSearch, supervisorClients, financieraClients]);
+    }, [portfolioSearch, clientActivityFilter, archivedSupervisorClients, supervisorClients, financieraClients]);
 
     const handleServerPortfolioSearch = useCallback(async () => {
         const term = portfolioSearch.trim();
@@ -1787,6 +1797,26 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
         } catch (e) { alert("Error al archivar"); }
     };
 
+    const handleUnarchiveClient = async (client: Client) => {
+        const weekLabel = currentWeek?.name || 'semana actual';
+        const message = currentWeek
+            ? `¿Desarchivar a "${client.name}"?\n\nSe reactivará en el ciclo actual (${weekLabel}).`
+            : `¿Desarchivar a "${client.name}"?\n\n(No hay ciclo activo abierto en este momento; volverá a tu lista.)`;
+        if (!confirm(message)) return;
+        try {
+            const payload: Partial<Client> = {
+                isArchived: false,
+                ...(currentWeek ? { weekId: currentWeek.id, registeredAt: Date.now() } : {})
+            };
+            await onUpdateClient(client.id, payload);
+            if (selectedClientHistory?.id === client.id) {
+                setSelectedClientHistory({ ...selectedClientHistory, ...payload });
+            }
+        } catch (e) {
+            alert("Error al desarchivar cliente.");
+        }
+    };
+
     const openEditModal = (client: Client) => {
         setEditingClient(client);
         setClientName(client.name || '');
@@ -2260,10 +2290,15 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                                     <CheckCircle className="w-4 h-4 text-green-500 flex-shrink-0" />
                                 )}
                             </h3>
-                            <p className="text-[9px] text-slate-400 font-mono font-bold uppercase">
-                                {client.id}
+                            <p className="text-[9px] text-slate-400 font-mono font-bold uppercase flex items-center gap-1.5 flex-wrap">
+                                <span>{client.id}</span>
+                                {client.isArchived && (
+                                    <span className="px-1.5 py-0.5 bg-red-100 text-red-600 rounded border border-red-200 text-[7.5px] font-black">
+                                        ARCHIVADO
+                                    </span>
+                                )}
                                 {client.supervisorId !== supervisor.id && (
-                                    <span className="ml-1.5 text-indigo-500">• {supervisorsById.get(client.supervisorId)?.name?.split(' ')[0] || 'OTRA SUP.'}</span>
+                                    <span className="text-indigo-500">• {supervisorsById.get(client.supervisorId)?.name?.split(' ')[0] || 'OTRA SUP.'}</span>
                                 )}
                             </p>
                         </div>
@@ -2429,7 +2464,17 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                             </button>
                         )}
 
-                        {canArchive && (
+                        {client.isArchived ? (
+                            (canArchive || canEdit) && (
+                                <button
+                                    onClick={(e) => { e.stopPropagation(); handleUnarchiveClient(client); }}
+                                    className="px-2.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl transition-colors flex items-center gap-1 text-[9px] font-black uppercase shadow-sm"
+                                    title="Desarchivar y mover al ciclo actual"
+                                >
+                                    <RefreshCw className="w-3.5 h-3.5" /> Desarchivar
+                                </button>
+                            )
+                        ) : canArchive && (
                             <button
                                 onClick={(e) => { e.stopPropagation(); confirmDeleteClient(client); }}
                                 className="p-2 bg-red-50 text-red-600 hover:bg-red-100 hover:text-red-700 border border-red-200/30 rounded-xl transition-colors"
@@ -2716,30 +2761,52 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                         </div>
                     )}
 
-                    {/* FILTRO DE CICLO DE 13 SEMANAS */}
-                    <div className="flex bg-slate-100 p-1 rounded-2xl gap-1 shadow-inner">
+                    {/* FILTRO DE CICLO DE 13 SEMANAS + ARCHIVADOS */}
+                    <div className="grid grid-cols-4 bg-slate-100 p-1 rounded-2xl gap-1 shadow-inner">
                         <button
                             onClick={() => setClientActivityFilter('ALL')}
-                            className={`flex-1 py-2.5 rounded-xl font-black text-[9px] uppercase transition-all flex items-center justify-center gap-1 ${clientActivityFilter === 'ALL' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
+                            className={`py-2.5 px-1 rounded-xl font-black text-[8.5px] uppercase transition-all flex items-center justify-center gap-1 whitespace-nowrap ${clientActivityFilter === 'ALL' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
                         >
                             Todos ({supervisorClients.length})
                         </button>
                         <button
                             onClick={() => setClientActivityFilter('ACTIVE')}
-                            className={`flex-1 py-2.5 rounded-xl font-black text-[9px] uppercase transition-all flex items-center justify-center gap-1 ${clientActivityFilter === 'ACTIVE' ? 'bg-emerald-600 text-white shadow-sm' : 'text-emerald-700 hover:text-emerald-900'}`}
+                            className={`py-2.5 px-1 rounded-xl font-black text-[8.5px] uppercase transition-all flex items-center justify-center gap-1 whitespace-nowrap ${clientActivityFilter === 'ACTIVE' ? 'bg-emerald-600 text-white shadow-sm' : 'text-emerald-700 hover:text-emerald-900'}`}
                         >
-                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                            Activos ({activeSupervisorClientsCount})
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse flex-shrink-0" />
+                            Act ({activeSupervisorClientsCount})
                         </button>
                         <button
                             onClick={() => setClientActivityFilter('INACTIVE')}
-                            className={`flex-1 py-2.5 rounded-xl font-black text-[9px] uppercase transition-all flex items-center justify-center gap-1 ${clientActivityFilter === 'INACTIVE' ? 'bg-slate-800 text-white shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
+                            className={`py-2.5 px-1 rounded-xl font-black text-[8.5px] uppercase transition-all flex items-center justify-center gap-1 whitespace-nowrap ${clientActivityFilter === 'INACTIVE' ? 'bg-slate-800 text-white shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
                         >
-                            <Clock className="w-3 h-3" />
-                            Inactivos ({inactiveSupervisorClientsCount})
+                            <Clock className="w-3 h-3 flex-shrink-0" />
+                            Inac ({inactiveSupervisorClientsCount})
+                        </button>
+                        <button
+                            onClick={() => setClientActivityFilter('ARCHIVED')}
+                            className={`py-2.5 px-1 rounded-xl font-black text-[8.5px] uppercase transition-all flex items-center justify-center gap-1 whitespace-nowrap ${clientActivityFilter === 'ARCHIVED' ? 'bg-rose-600 text-white shadow-sm' : 'text-rose-700 hover:text-rose-900'}`}
+                        >
+                            <Archive className="w-3 h-3 flex-shrink-0" />
+                            Arch ({archivedSupervisorClients.length})
                         </button>
                     </div>
 
+                    {clientActivityFilter === 'ARCHIVED' ? (
+                        <div className="space-y-3">
+                            <h4 className="text-[10px] font-black text-rose-500 uppercase tracking-widest flex items-center gap-2 px-2">
+                                <Archive className="w-3 h-3" /> Clientes Archivados ({archivedSupervisorClients.length})
+                            </h4>
+                            {archivedSupervisorClients.length > 0 ? (
+                                archivedSupervisorClients.map(renderClientCard)
+                            ) : (
+                                <div className="p-10 bg-slate-50 rounded-2xl border border-dashed border-slate-200 text-center">
+                                    <p className="text-[9px] font-black text-slate-400 uppercase tracking-widest">No tienes clientes archivados</p>
+                                </div>
+                            )}
+                        </div>
+                    ) : (
+                    <>
                     {/* SEMANA ACTUAL */}
                     <div className="space-y-3">
                         <h4 className="text-[10px] font-black text-indigo-500 uppercase tracking-widest flex items-center gap-2 px-2">
@@ -2805,6 +2872,8 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                                 </div>
                             )}
                         </div>
+                    )}
+                    </>
                     )}
                 </div>
             )}
@@ -5540,6 +5609,15 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                                     </div>
                                 </div>
                                 <div className="flex items-center gap-1.5">
+                                    {selectedClientHistory.isArchived && (supervisor.canArchiveClients || supervisor.canEditClients) && (
+                                        <button
+                                            onClick={() => handleUnarchiveClient(selectedClientHistory)}
+                                            className="px-2.5 py-2 text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 transition-colors flex items-center gap-1 text-[9px] font-black uppercase"
+                                            title="Desarchivar y mover al ciclo actual"
+                                        >
+                                            <RefreshCw className="w-3.5 h-3.5" /> Desarchivar
+                                        </button>
+                                    )}
                                     {supervisor.canEditClients && (
                                         <button
                                             onClick={() => openEditModal(selectedClientHistory)}
