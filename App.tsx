@@ -161,9 +161,11 @@ const App: React.FC = () => {
   const [appState, setAppState] = useState<AppState>(INITIAL_STATE);
   // Separate on-demand fetched clients so onSnapshot replacements NEVER erase search hits
   const [fetchedClients, setFetchedClients] = useState<Record<string, Client>>({});
-  // Active-window live supervisor stream (only last 13 weeks loaded upfront for speed!)
+  // Active-window live supervisor stream (only current + previous week = 2 weeks loaded upfront!)
   const [ownSupClients, setOwnSupClients] = useState<Client[] | null>(null);
   const [supInitialLoading, setSupInitialLoading] = useState(false);
+  const [supMoreActiveLoaded, setSupMoreActiveLoaded] = useState(false);
+  const [supMoreActiveLoading, setSupMoreActiveLoading] = useState(false);
   const [supAllClientsLoaded, setSupAllClientsLoaded] = useState(false);
   const [supAllClientsLoading, setSupAllClientsLoading] = useState(false);
   const [finStreamClients, setFinStreamClients] = useState<Client[]>([]);
@@ -307,9 +309,11 @@ const App: React.FC = () => {
     };
   }, []);
 
-  // Compute last 13 weeks for supervisor's financiera (single-field `in` query — zero composite index needed!)
-  const supervisorActiveWeekIds = useMemo(() => {
-    if (currentUserRole !== UserRole.SUPERVISOR) return [] as string[];
+  // Split the 13-week active cycle: first 2 weeks live on startup, weeks 3-13 loaded on demand via "Cargar más"
+  const { supervisorInitialWeekIds, supervisorRemainingActiveWeekIds } = useMemo(() => {
+    if (currentUserRole !== UserRole.SUPERVISOR) {
+      return { supervisorInitialWeekIds: [] as string[], supervisorRemainingActiveWeekIds: [] as string[] };
+    }
     const finWeeksDesc = appState.weeks
       .filter(w => !currentUserFinId || w.financieraId === currentUserFinId)
       .sort((a, b) => b.startDate - a.startDate);
@@ -317,12 +321,18 @@ const App: React.FC = () => {
     const windowWeeks = activeIdx >= 0
       ? finWeeksDesc.slice(activeIdx, activeIdx + 13)
       : finWeeksDesc.slice(0, 13);
-    return windowWeeks.map(w => w.id).slice(0, 30);
+    const ids = windowWeeks.map(w => w.id).slice(0, 30);
+    return {
+      supervisorInitialWeekIds: ids.slice(0, 2),
+      supervisorRemainingActiveWeekIds: ids.slice(2)
+    };
   }, [appState.weeks, currentUserRole, currentUserFinId]);
-  const supervisorActiveWeekIdsKey = supervisorActiveWeekIds.join('|');
+  const supervisorInitialWeekIdsKey = supervisorInitialWeekIds.join('|');
 
-  // Reset full-history flag when user changes (logout or switch supervisor)
+  // Reset lazy-load flags when user changes (logout or switch supervisor)
   useEffect(() => {
+    setSupMoreActiveLoaded(false);
+    setSupMoreActiveLoading(false);
     setSupAllClientsLoaded(false);
     setSupAllClientsLoading(false);
   }, [currentUserRole, currentUserId, currentUserFinId]);
@@ -347,23 +357,23 @@ const App: React.FC = () => {
     const oneYearAgo = Date.now() - (365 * 24 * 60 * 60 * 1000);
 
     if (currentUserRole === UserRole.SUPERVISOR) {
-      // Wait for weeks list so we subscribe directly to the 13-week ACTIVE window (no full historical download on login!)
+      // Wait for weeks list so we subscribe directly to ONLY the first 2 weeks (current + previous)!
       if (!coreReady.weeks) {
         setSupInitialLoading(true);
-      } else if (supervisorActiveWeekIds.length > 0) {
+      } else if (supervisorInitialWeekIds.length > 0) {
         setSupInitialLoading(true);
-        const activeWindowQuery = query(
+        const initialWindowQuery = query(
           collection(db, 'clients'),
-          where('weekId', 'in', supervisorActiveWeekIds)
+          where('weekId', 'in', supervisorInitialWeekIds)
         );
-        unsubs.push(onSnapshot(activeWindowQuery, (snap) => {
+        unsubs.push(onSnapshot(initialWindowQuery, (snap) => {
           const docs = snap.docs
             .map(d => ({ id: d.id, ...d.data() } as Client))
             .filter(c => !currentUserFinId || !c.financieraId || c.financieraId === currentUserFinId);
           setOwnSupClients(docs);
           setSupInitialLoading(false);
         }, (err) => {
-          console.error("Error listening to active window clients:", err);
+          console.error("Error listening to initial active clients:", err);
           setSupInitialLoading(false);
         }));
       } else {
@@ -376,6 +386,7 @@ const App: React.FC = () => {
         unsubs.push(onSnapshot(ownFallbackQuery, (snap) => {
           setOwnSupClients(snap.docs.map(d => ({ id: d.id, ...d.data() } as Client)));
           setSupInitialLoading(false);
+          setSupMoreActiveLoaded(true);
           setSupAllClientsLoaded(true);
         }, (err) => {
           console.error("Error listening to supervisor clients:", err);
@@ -457,7 +468,41 @@ const App: React.FC = () => {
     }
 
     return () => unsubs.forEach(f => f());
-  }, [currentUserRole, currentUserId, currentUserFinId, coreReady.weeks, supervisorActiveWeekIdsKey]);
+  }, [currentUserRole, currentUserId, currentUserFinId, coreReady.weeks, supervisorInitialWeekIdsKey]);
+
+  // On-demand loader for remaining active weeks (weeks 3-13) via "Cargar más"
+  const loadMoreActiveWeeks = useCallback(async (): Promise<void> => {
+    if (currentUserRole !== UserRole.SUPERVISOR || !currentUserId) return;
+    if (supMoreActiveLoaded || supMoreActiveLoading || supervisorRemainingActiveWeekIds.length === 0) {
+      setSupMoreActiveLoaded(true);
+      return;
+    }
+    setSupMoreActiveLoading(true);
+    try {
+      const snap = await getDocs(query(
+        collection(db, 'clients'),
+        where('weekId', 'in', supervisorRemainingActiveWeekIds)
+      ));
+      const docs = snap.docs
+        .map(d => ({ id: d.id, ...d.data() } as Client))
+        .filter(c => !currentUserFinId || !c.financieraId || c.financieraId === currentUserFinId);
+      if (docs.length > 0) {
+        setFetchedClients(prev => {
+          const next = { ...prev };
+          for (const c of docs) {
+            next[c.id] = c;
+          }
+          return next;
+        });
+      }
+      setSupMoreActiveLoaded(true);
+    } catch (err) {
+      console.error("Error loading remaining active weeks:", err);
+      throw err;
+    } finally {
+      setSupMoreActiveLoading(false);
+    }
+  }, [currentUserRole, currentUserId, currentUserFinId, supMoreActiveLoaded, supMoreActiveLoading, supervisorRemainingActiveWeekIds]);
 
   // On-demand loader for Supervisor tabs: Inactivos, Archivados, Todos (single-field auto-index)
   const loadAllSupervisorClients = useCallback(async (force = false): Promise<void> => {
@@ -479,6 +524,7 @@ const App: React.FC = () => {
           return next;
         });
       }
+      setSupMoreActiveLoaded(true);
       setSupAllClientsLoaded(true);
     } catch (err) {
       console.error("Error loading all supervisor clients:", err);
@@ -1790,6 +1836,10 @@ const App: React.FC = () => {
                   onFetchClient={fetchClientById}
                   onSearchClientsByName={searchClientsByName}
                   onLoadAllSupervisorClients={loadAllSupervisorClients}
+                  onLoadMoreActiveWeeks={loadMoreActiveWeeks}
+                  remainingActiveWeeksCount={supervisorRemainingActiveWeekIds.length}
+                  moreActiveWeeksLoaded={supMoreActiveLoaded}
+                  isLoadingMoreActiveWeeks={supMoreActiveLoading}
                   isInitialLoadingClients={supInitialLoading}
                   isLoadingAllClients={supAllClientsLoading}
                   allClientsLoaded={supAllClientsLoaded}

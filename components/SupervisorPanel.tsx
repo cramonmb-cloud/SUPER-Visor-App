@@ -23,6 +23,10 @@ interface SupervisorPanelProps {
     onFetchClient: (clientId: string) => Promise<Client | null>;
     onSearchClientsByName?: (query: string, financieraId?: string) => Promise<Client[]>;
     onLoadAllSupervisorClients?: (force?: boolean) => Promise<void>;
+    onLoadMoreActiveWeeks?: () => Promise<void>;
+    remainingActiveWeeksCount?: number;
+    moreActiveWeeksLoaded?: boolean;
+    isLoadingMoreActiveWeeks?: boolean;
     isInitialLoadingClients?: boolean;
     isLoadingAllClients?: boolean;
     allClientsLoaded?: boolean;
@@ -68,7 +72,7 @@ const compressImage = (file: File): Promise<File> => {
 };
 
 export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
-    supervisor, clients, visits, onRegisterClient, onRecordVisit, onUpdateAvalVisit, onUpdateClient, onDeleteClient, onFetchClient, onSearchClientsByName, onLoadAllSupervisorClients, isInitialLoadingClients = false, isLoadingAllClients = false, allClientsLoaded = true, validQRs, settings, currentWeek, allWeeks = [], allSupervisors = [], financieras = [], onUpdateSupervisorSelf
+    supervisor, clients, visits, onRegisterClient, onRecordVisit, onUpdateAvalVisit, onUpdateClient, onDeleteClient, onFetchClient, onSearchClientsByName, onLoadAllSupervisorClients, onLoadMoreActiveWeeks, remainingActiveWeeksCount = 0, moreActiveWeeksLoaded = true, isLoadingMoreActiveWeeks = false, isInitialLoadingClients = false, isLoadingAllClients = false, allClientsLoaded = true, validQRs, settings, currentWeek, allWeeks = [], allSupervisors = [], financieras = [], onUpdateSupervisorSelf
 }) => {
     const [view, setView] = useState<'list' | 'scan' | 'aval_visit'>('list');
     const [targetAvalClient, setTargetAvalClient] = useState<Client | null>(null);
@@ -2789,7 +2793,9 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                                 Activos
                             </span>
                             <span className={`text-[8px] font-bold ${clientActivityFilter === 'ACTIVE' ? 'text-emerald-100' : 'text-emerald-600/80'}`}>
-                                {isInitialLoadingClients ? '...' : `(${activeSupervisorClientsCount})`}
+                                {isInitialLoadingClients
+                                    ? '...'
+                                    : `(${activeSupervisorClientsCount}${!moreActiveWeeksLoaded && remainingActiveWeeksCount > 0 ? '+' : ''})`}
                             </span>
                         </button>
                         <button
@@ -2895,7 +2901,7 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                     )}
 
                     {/* HISTÓRICO Y OTROS */}
-                    {(pastWeeksGrouped.length > 0 || otherClients.length > 0) && (
+                    {(pastWeeksGrouped.length > 0 || otherClients.length > 0 || (clientActivityFilter === 'ACTIVE' && remainingActiveWeeksCount > 0 && !moreActiveWeeksLoaded && onLoadMoreActiveWeeks)) && (
                         <div className="space-y-3 pt-4 border-t border-slate-100">
                             <h4 className="text-[10px] font-black text-slate-400 uppercase tracking-widest px-2">Historial / Semanas Anteriores</h4>
 
@@ -2943,6 +2949,33 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                                         </div>
                                     )}
                                 </div>
+                            )}
+
+                            {clientActivityFilter === 'ACTIVE' && remainingActiveWeeksCount > 0 && !moreActiveWeeksLoaded && onLoadMoreActiveWeeks && (
+                                <button
+                                    type="button"
+                                    disabled={isLoadingMoreActiveWeeks}
+                                    onClick={async () => {
+                                        try {
+                                            await onLoadMoreActiveWeeks();
+                                        } catch {
+                                            alert('No se pudieron cargar las semanas anteriores. Reintenta.');
+                                        }
+                                    }}
+                                    className="w-full py-4 px-5 bg-indigo-50 hover:bg-indigo-100 active:scale-[0.99] border border-indigo-200 rounded-2xl text-indigo-700 font-black uppercase text-[10px] tracking-widest flex items-center justify-center gap-2 transition-all shadow-sm disabled:opacity-60"
+                                >
+                                    {isLoadingMoreActiveWeeks ? (
+                                        <>
+                                            <Loader2 className="w-4 h-4 animate-spin" />
+                                            Cargando semanas activas...
+                                        </>
+                                    ) : (
+                                        <>
+                                            <ChevronDown className="w-4 h-4" />
+                                            Cargar más ({remainingActiveWeeksCount} semana{remainingActiveWeeksCount === 1 ? '' : 's'} activa{remainingActiveWeeksCount === 1 ? '' : 's'} más)
+                                        </>
+                                    )}
+                                </button>
                             )}
                         </div>
                     )}
