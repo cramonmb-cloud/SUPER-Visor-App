@@ -71,7 +71,7 @@ interface AdminPanelProps {
   onUpdateSupervisor: (id: string, name: string, pin: string, canEditClients: boolean, canArchiveClients: boolean, canEditPhotos: boolean, financieraId: string, birthDay?: number, birthMonth?: number) => void;
   onGenerateQR: (count: number, prefix: string, financieraId: string) => void;
   onDeleteSupervisor: (id: string) => void;
-  onUpdateSettings: (prefix: string, nextSeq: string, appName: string, rules?: RegistrationRules, verName?: string, verColor?: string, logoUrl?: string, designVersion?: 'v1' | 'v2', logoGifUrl?: string, footerLogoUrl?: string, footerInfoHtml?: string, birthdayPetUrl?: string, birthdayDurationSeconds?: number, avalRouteBgUrl?: string) => void;
+  onUpdateSettings: (prefix: string, nextSeq: string, appName: string, rules?: RegistrationRules, verName?: string, verColor?: string, logoUrl?: string, designVersion?: 'v1' | 'v2', logoGifUrl?: string, footerLogoUrl?: string, footerInfoHtml?: string, birthdayPetUrl?: string, birthdayDurationSeconds?: number, avalRouteBgUrl?: string, supervisorSessionTimeoutMinutes?: number) => void;
   onUpdateClient: (clientId: string, data: Partial<Client>) => void;
   onDeleteClient: (clientId: string) => void;
   onFetchClient: (clientId: string) => Promise<Client | null>;
@@ -157,6 +157,7 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
   const [footerInfoHtml, setFooterInfoHtml] = useState(data.settings?.footerInfoHtml || '');
   const [birthdayPetUrl, setBirthdayPetUrl] = useState(data.settings?.birthdayPetUrl || '');
   const [birthdayDurationSeconds, setBirthdayDurationSeconds] = useState<number>(data.settings?.birthdayDurationSeconds ?? 5);
+  const [supervisorSessionTimeoutMinutes, setSupervisorSessionTimeoutMinutes] = useState<number>(data.settings?.supervisorSessionTimeoutMinutes ?? 60);
   const [avalRouteBgUrl, setAvalRouteBgUrl] = useState(data.settings?.avalRouteBgUrl !== undefined ? data.settings.avalRouteBgUrl : '/route-map-visit.png');
   const [designVersion, setDesignVersion] = useState<'v1' | 'v2'>(data.settings?.adminDesignVersion || 'v1');
   const [reqFacade, setReqFacade] = useState(data.settings?.registrationRules?.requireFacade ?? true);
@@ -815,6 +816,7 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
         setFooterInfoHtml(data.settings.footerInfoHtml || '');
         setBirthdayPetUrl(data.settings.birthdayPetUrl || '');
         setBirthdayDurationSeconds(data.settings.birthdayDurationSeconds ?? 5);
+        setSupervisorSessionTimeoutMinutes(data.settings.supervisorSessionTimeoutMinutes ?? 60);
         setAvalRouteBgUrl(data.settings.avalRouteBgUrl !== undefined ? data.settings.avalRouteBgUrl : '/route-map-visit.png');
         setReqFacade(data.settings.registrationRules?.requireFacade ?? true);
         setMinGuarantees(data.settings.registrationRules?.minGuarantees ?? (data.settings.registrationRules?.requireGuarantee ? 1 : 0));
@@ -822,7 +824,8 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
   }, [data.settings]);
 
   const handleSaveSettings = () => {
-    onUpdateSettings(prefix, sequence, appName, { requireFacade: reqFacade, requireGuarantee: minGuarantees > 0, minGuarantees }, `v${VERSION}`, versionColor, logoUrl, designVersion, logoGifUrl, footerLogoUrl, footerInfoHtml, birthdayPetUrl, birthdayDurationSeconds, avalRouteBgUrl);
+    const safeSessionMinutes = Math.max(1, Math.min(1440, Math.round(supervisorSessionTimeoutMinutes || 60)));
+    onUpdateSettings(prefix, sequence, appName, { requireFacade: reqFacade, requireGuarantee: minGuarantees > 0, minGuarantees }, `v${VERSION}`, versionColor, logoUrl, designVersion, logoGifUrl, footerLogoUrl, footerInfoHtml, birthdayPetUrl, birthdayDurationSeconds, avalRouteBgUrl, safeSessionMinutes);
     alert("Ajustes globales actualizados. La PWA se actualizará en unos instantes.");
   };
 
@@ -3434,6 +3437,27 @@ const AdminPanelV1: React.FC<AdminPanelProps> = (props) => {
                                                             style={{ backgroundColor: c.hex }} 
                                                         />
                                                     ))}
+                                                </div>
+                                            </div>
+
+                                            <div className="pt-4 border-t border-slate-100 space-y-2">
+                                                <div className="flex items-center justify-between gap-4">
+                                                    <div>
+                                                        <label className="text-[10px] font-black text-slate-800 uppercase tracking-widest px-1 flex items-center gap-1.5">
+                                                            <Clock className="w-3.5 h-3.5 text-indigo-600" /> Sesión de Supervisoras (Minutos)
+                                                        </label>
+                                                        <p className="text-[9px] font-bold text-slate-400 uppercase px-1">
+                                                            Tiempo de inactividad antes de volver a pedir el código PIN (por defecto: 60 min)
+                                                        </p>
+                                                    </div>
+                                                    <input
+                                                        type="number"
+                                                        min="1"
+                                                        max="1440"
+                                                        value={supervisorSessionTimeoutMinutes}
+                                                        onChange={e => setSupervisorSessionTimeoutMinutes(Math.max(1, Math.min(1440, parseInt(e.target.value, 10) || 60)))}
+                                                        className="w-28 p-3.5 bg-indigo-50/40 border border-indigo-100 rounded-2xl font-black text-indigo-700 text-center text-sm outline-none focus:ring-2 focus:ring-indigo-500 transition-all"
+                                                    />
                                                 </div>
                                             </div>
 

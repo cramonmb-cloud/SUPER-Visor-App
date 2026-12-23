@@ -81,6 +81,9 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
     const [renewalSourceClientId, setRenewalSourceClientId] = useState<string | null>(null); // NEW: Original Client ID for renewal
     const [clientSearchQuery, setClientSearchQuery] = useState(''); // NEW: Search query for renewal
     const [portfolioSearch, setPortfolioSearch] = useState(''); // Search bar on main supervisor list view
+    const [scanMode, setScanMode] = useState<'visit' | 'search'>('visit');
+    const scanModeRef = useRef<'visit' | 'search'>('visit');
+    scanModeRef.current = scanMode;
     const [isSearchingServer, setIsSearchingServer] = useState(false);
     const [serverSearchStatus, setServerSearchStatus] = useState<string | null>(null);
     const [renewalSearchStatus, setRenewalSearchStatus] = useState<string | null>(null);
@@ -994,7 +997,8 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
     };
 
     const startScanning = useCallback(() => {
-        if (!currentWeek) return;
+        if (!currentWeek && scanModeRef.current !== 'search') return;
+        setCameraError('');
         setScanStatus('scanning');
         navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } })
             .then((stream) => {
@@ -1005,7 +1009,7 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                     requestAnimationFrame(tick);
                 }
             }).catch(() => { setCameraError("Error cámara"); setScanStatus('error'); });
-    }, [currentWeek]);
+    }, [currentWeek, scanMode]);
 
     const tick = () => {
         if (!videoRef.current || !canvasRef.current) return;
@@ -1082,6 +1086,31 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
             stopScanning();
             const normalizedCode = code.trim().toUpperCase();
             setScannedCode(normalizedCode);
+
+            // Search mode: find an existing client by QR without recording a visit
+            if (scanModeRef.current === 'search') {
+                setScanStatus('processing');
+                let found = clients.find(c => c.id.toUpperCase() === normalizedCode) || null;
+                if (!found) {
+                    found = await onFetchClient(normalizedCode);
+                }
+                setPortfolioSearch(normalizedCode);
+                setScanMode('visit');
+                scanModeRef.current = 'visit';
+                setShowManualInput(false);
+                setManualCodeInput('');
+                setScanStatus('idle');
+                setView('list');
+
+                if (found) {
+                    setServerSearchStatus(`Cliente encontrado por QR: ${found.name}`);
+                    setSelectedClientHistory(found);
+                } else {
+                    setServerSearchStatus(`No se encontró ningún cliente con el QR ${normalizedCode}.`);
+                }
+                return;
+            }
+
             setScanStatus('processing');
 
             // Timeout de seguridad: Si en 10 segundos no ha cambiado de estado, resetear
@@ -2562,7 +2591,7 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                         </span>
                     </h1>
                     <p className="text-xs font-bold text-slate-400 uppercase tracking-widest mt-2">
-                        {view === 'list' ? 'Gestión de Cartera' : view === 'scan' ? 'Modo Escáner' : 'Registro de Aval'}
+                        {view === 'list' ? 'Gestión de Cartera' : view === 'scan' ? (scanMode === 'search' ? 'Buscar por QR' : 'Modo Escáner') : 'Registro de Aval'}
                     </p>
                 </div>
                 {(supervisorFinanciera?.logoGifUrl || supervisorFinanciera?.logoUrl) && (
@@ -2580,7 +2609,14 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                 <div className="space-y-6">
                     {/* BOTÓN REGISTRAR VISITA - MAXI TAMAÑO PARA MÓVIL */}
                     <button
-                        onClick={() => currentWeek ? setView('scan') : alert("Sistema Cerrado")}
+                        onClick={() => {
+                            if (!currentWeek) { alert("Sistema Cerrado"); return; }
+                            setScanMode('visit');
+                            scanModeRef.current = 'visit';
+                            setShowManualInput(false);
+                            setManualCodeInput('');
+                            setView('scan');
+                        }}
                         disabled={!currentWeek}
                         className={`w-full py-6 rounded-3xl flex flex-col items-center justify-center gap-2 text-white font-black shadow-2xl uppercase transition-all active:scale-95 ${currentWeek ? 'bg-gradient-to-r from-blue-900 via-blue-800 to-indigo-900 hover:from-blue-950 hover:to-indigo-950 shadow-blue-900/30' : 'bg-slate-300 shadow-none'}`}
                     >
@@ -2622,6 +2658,22 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                                     </button>
                                 )}
                             </div>
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    setScanMode('search');
+                                    scanModeRef.current = 'search';
+                                    setShowManualInput(false);
+                                    setManualCodeInput('');
+                                    setServerSearchStatus(null);
+                                    setView('scan');
+                                }}
+                                className="px-3.5 py-2.5 bg-indigo-600 hover:bg-indigo-700 active:scale-95 text-white rounded-2xl shadow-sm flex items-center justify-center transition-all flex-shrink-0"
+                                title="Buscar cliente escaneando su código QR"
+                                aria-label="Buscar cliente escaneando código QR"
+                            >
+                                <QrCode className="w-5 h-5" />
+                            </button>
                             {onSearchClientsByName && portfolioSearch.trim().length >= 3 && (
                                 <button
                                     disabled={isSearchingServer}
@@ -3921,7 +3973,9 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                         <div className="w-64 h-64 border-2 border-white/50 rounded-3xl relative mb-8">
                             <div className="absolute inset-0 border-4 border-indigo-500 animate-pulse rounded-2xl"></div>
                         </div>
-                        <p className="text-white font-black text-xs uppercase tracking-widest bg-indigo-600/90 px-6 py-2.5 rounded-full shadow-lg border border-indigo-400">Escanea Código del Cliente</p>
+                        <p className={`text-white font-black text-xs uppercase tracking-widest px-6 py-2.5 rounded-full shadow-lg border ${scanMode === 'search' ? 'bg-emerald-600/90 border-emerald-400' : 'bg-indigo-600/90 border-indigo-400'}`}>
+                            {scanMode === 'search' ? 'Escanea QR para Buscar Cliente' : 'Escanea Código del Cliente'}
+                        </p>
 
                         {!showManualInput ? (
                             <button
@@ -3966,7 +4020,7 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                             </div>
                         )}
 
-                        <button onClick={() => setView('list')} className="mt-8 bg-white/20 text-white px-6 py-2 rounded-xl text-xs font-black uppercase backdrop-blur-md">Cancelar</button>
+                        <button onClick={() => { setScanMode('visit'); scanModeRef.current = 'visit'; setView('list'); }} className="mt-8 bg-white/20 text-white px-6 py-2 rounded-xl text-xs font-black uppercase backdrop-blur-md">Cancelar</button>
                         {cameraError && <p className="text-red-400 mt-6 text-[10px] font-black uppercase bg-black/60 px-4 py-2 rounded-lg">{cameraError}</p>}
                     </div>
                 </div>

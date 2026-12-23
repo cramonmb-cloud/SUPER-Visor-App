@@ -33,6 +33,45 @@ import {
 } from 'firebase/firestore';
 
 const CURRENT_APP_VERSION = "8.0-SYNC-FIX";
+const SUPERVISOR_SESSION_KEY = "visor_sup_session_v1";
+
+interface SavedSupervisorSession {
+  supervisorId: string;
+  lastActivityAt: number;
+}
+
+const readSupervisorSession = (): SavedSupervisorSession | null => {
+  try {
+    const raw = localStorage.getItem(SUPERVISOR_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.supervisorId === 'string' && typeof parsed.lastActivityAt === 'number') {
+      return parsed;
+    }
+  } catch {
+    // Ignore storage errors (e.g. private browsing)
+  }
+  return null;
+};
+
+const writeSupervisorSession = (supervisorId: string, lastActivityAt: number = Date.now()) => {
+  try {
+    localStorage.setItem(
+      SUPERVISOR_SESSION_KEY,
+      JSON.stringify({ supervisorId, lastActivityAt })
+    );
+  } catch {
+    // Ignore storage errors
+  }
+};
+
+const clearSupervisorSession = () => {
+  try {
+    localStorage.removeItem(SUPERVISOR_SESSION_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+};
 
 const INITIAL_STATE: AppState = {
   supervisors: [],
@@ -49,7 +88,8 @@ const INITIAL_STATE: AppState = {
       registrationRules: { requireFacade: true, requireGuarantee: true },
       footerLogoUrl: '',
       footerInfoHtml: '',
-      avalRouteBgUrl: '/route-map-visit.png'
+      avalRouteBgUrl: '/route-map-visit.png',
+      supervisorSessionTimeoutMinutes: 60
   },
   systemUsers: [],
   weeks: [],
@@ -114,7 +154,10 @@ const commitBatchOperations = async (
 
 const App: React.FC = () => {
   const [loading, setLoading] = useState(true);
-  const [coreReady, setCoreReady] = useState({ settings: false, weeks: false });
+  const [coreReady, setCoreReady] = useState({ settings: false, weeks: false, supervisors: false });
+  const hasSavedSupSessionRef = useRef<boolean>(Boolean(readSupervisorSession()));
+  const sessionRestoreAttemptedRef = useRef(false);
+  const lastActivityWriteRef = useRef<number>(0);
   const [appState, setAppState] = useState<AppState>(INITIAL_STATE);
   // Separate on-demand fetched clients so onSnapshot replacements NEVER erase search hits
   const [fetchedClients, setFetchedClients] = useState<Record<string, Client>>({});
@@ -231,7 +274,11 @@ const App: React.FC = () => {
 
       unsubs.push(onSnapshot(collection(db, 'supervisors'), (snap) => {
           setAppState(p => ({ ...p, supervisors: snap.docs.map(d => ({ id: d.id, ...d.data() } as Supervisor)) }));
-      }, (err) => console.error("Error listening to supervisors:", err)));
+          setCoreReady(prev => prev.supervisors ? prev : { ...prev, supervisors: true });
+      }, (err) => {
+          console.error("Error listening to supervisors:", err);
+          setCoreReady(prev => prev.supervisors ? prev : { ...prev, supervisors: true });
+      }));
 
       unsubs.push(onSnapshot(collection(db, 'system_users'), (snap) => {
           setAppState(p => ({ ...p, systemUsers: snap.docs.map(d => ({ id: d.id, ...d.data() } as SystemUser)) }));
@@ -390,14 +437,101 @@ const App: React.FC = () => {
     return Array.from(byId.values());
   }, [currentUserRole, ownSupClients, finStreamClients, appState.clients, fetchedClients]);
 
-  // Solo quitamos el loading cuando tanto Ajustes como Semanas hayan respondido (o timeout de 5s)
+  const supervisorSessionTimeoutMs = Math.max(
+    1,
+    Number(appState.settings?.supervisorSessionTimeoutMinutes ?? 60) || 60
+  ) * 60_000;
+
+  // Restore supervisor session on reload if inactivity window has not expired
   useEffect(() => {
-      if (coreReady.settings && coreReady.weeks) {
+    if (sessionRestoreAttemptedRef.current) return;
+    if (!coreReady.settings || !coreReady.supervisors) return;
+    sessionRestoreAttemptedRef.current = true;
+
+    if (currentUser) return;
+    const saved = readSupervisorSession();
+    if (!saved) return;
+
+    const now = Date.now();
+    if (now - saved.lastActivityAt > supervisorSessionTimeoutMs) {
+      clearSupervisorSession();
+      return;
+    }
+
+    const sup = appState.supervisors.find(s => s.id === saved.supervisorId);
+    if (!sup) {
+      clearSupervisorSession();
+      return;
+    }
+
+    lastActivityWriteRef.current = now;
+    writeSupervisorSession(sup.id, now);
+    setCurrentUser({ role: UserRole.SUPERVISOR, data: sup, name: sup.name });
+  }, [coreReady.settings, coreReady.supervisors, appState.supervisors, supervisorSessionTimeoutMs, currentUser]);
+
+  // Track supervisor activity & auto-expire session after inactivity timeout
+  useEffect(() => {
+    if (currentUserRole !== UserRole.SUPERVISOR || !currentUserId) return;
+
+    const expireIfNeeded = (): boolean => {
+      const saved = readSupervisorSession();
+      if (!saved || saved.supervisorId !== currentUserId) {
+        return false;
+      }
+      if (Date.now() - saved.lastActivityAt > supervisorSessionTimeoutMs) {
+        clearSupervisorSession();
+        setCurrentUser(null);
+        return true;
+      }
+      return false;
+    };
+
+    const recordActivity = () => {
+      if (expireIfNeeded()) return;
+      const now = Date.now();
+      if (now - lastActivityWriteRef.current >= 15_000) {
+        lastActivityWriteRef.current = now;
+        writeSupervisorSession(currentUserId, now);
+      }
+    };
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        expireIfNeeded();
+      }
+    };
+
+    // Ensure session exists for active supervisor
+    if (!readSupervisorSession()) {
+      const now = Date.now();
+      lastActivityWriteRef.current = now;
+      writeSupervisorSession(currentUserId, now);
+    }
+
+    const activityEvents: Array<keyof WindowEventMap> = ['pointerdown', 'keydown', 'touchstart', 'scroll'];
+    activityEvents.forEach(evt => window.addEventListener(evt, recordActivity, { passive: true, capture: true }));
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
+    const checkInterval = window.setInterval(expireIfNeeded, 30_000);
+
+    return () => {
+      activityEvents.forEach(evt => window.removeEventListener(evt, recordActivity, { capture: true } as EventListenerOptions));
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.clearInterval(checkInterval);
+    };
+  }, [currentUserRole, currentUserId, supervisorSessionTimeoutMs]);
+
+  // Solo quitamos el loading cuando Ajustes y Semanas (y Supervisores si hay sesión guardada) hayan respondido (o timeout de 5s)
+  useEffect(() => {
+      const waitForSupervisors = hasSavedSupSessionRef.current ? coreReady.supervisors : true;
+      if (coreReady.settings && coreReady.weeks && waitForSupervisors) {
           setLoading(false);
       }
       const timeout = setTimeout(() => setLoading(false), 5000);
       return () => clearTimeout(timeout);
-  }, [coreReady.settings, coreReady.weeks]);
+  }, [coreReady.settings, coreReady.weeks, coreReady.supervisors]);
 
   // Sync currentUser data with appState (for permission updates) without churning unnecessarily
   useEffect(() => {
@@ -535,6 +669,9 @@ const App: React.FC = () => {
       return true; 
     }
     if (sup) {
+      const now = Date.now();
+      lastActivityWriteRef.current = now;
+      writeSupervisorSession(sup.id, now);
       setCurrentUser({ role: UserRole.SUPERVISOR, data: sup, name: sup.name });
       try {
         const meta = await getDeviceMetadata();
@@ -796,7 +933,8 @@ const App: React.FC = () => {
     footerInfoHtml?: string, 
     birthdayPetUrl?: string, 
     birthdayDurationSeconds?: number,
-    avalRouteBgUrl?: string
+    avalRouteBgUrl?: string,
+    supervisorSessionTimeoutMinutes?: number
   ) => { 
     if (typeof prefixOrSettings === 'object') {
       await setDoc(doc(db, 'settings', 'global'), prefixOrSettings, { merge: true });
@@ -819,6 +957,9 @@ const App: React.FC = () => {
     if (birthdayPetUrl !== undefined) payload.birthdayPetUrl = birthdayPetUrl;
     if (birthdayDurationSeconds !== undefined) payload.birthdayDurationSeconds = birthdayDurationSeconds;
     if (avalRouteBgUrl !== undefined) payload.avalRouteBgUrl = avalRouteBgUrl;
+    if (supervisorSessionTimeoutMinutes !== undefined) {
+      payload.supervisorSessionTimeoutMinutes = Math.max(1, Math.min(1440, Math.round(supervisorSessionTimeoutMinutes)));
+    }
 
     await setDoc(doc(db, 'settings', 'global'), payload, { merge: true }); 
   };
@@ -1506,7 +1647,10 @@ const App: React.FC = () => {
             userRole={currentUser.role === UserRole.VIEWER ? 'VISOR' : currentUser.role} 
             userName={currentUser.name} 
             appName={appState.settings.appName} 
-            onLogout={() => setCurrentUser(null)}
+            onLogout={() => {
+              clearSupervisorSession();
+              setCurrentUser(null);
+            }}
             onRefresh={forceRefresh}
             assignedFinancieraNames={assignedFinancieraNames}
             appLogo={appState.settings.logoUrl}

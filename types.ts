@@ -187,6 +187,7 @@ export interface SystemSettings {
   forceUpdateTimestamp?: number; // NEW: Timestamp when forced update was broadcast
   forceUpdateVersionName?: string; // NEW: Target version name for the update
   forceUpdateMessage?: string; // NEW: Custom update message
+  supervisorSessionTimeoutMinutes?: number; // Inactivity timeout (minutes) for supervisor sessions. Default: 60
 }
 
 export enum ApiPermission {
