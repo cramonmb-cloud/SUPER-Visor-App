@@ -361,7 +361,7 @@ const App: React.FC = () => {
   }, [appState.weeks, currentUserRole, currentUserFinId]);
   const supervisorInitialWeekIdsKey = supervisorInitialWeekIds.join('|');
 
-  // Reset lazy-load flags and fetched cache when user, role, financiera, or active week window changes
+  // Reset load flags and fetched cache when user, role, or financiera changes
   useEffect(() => {
     setSupMoreActiveLoaded(false);
     setSupMoreActiveLoading(false);
@@ -369,12 +369,6 @@ const App: React.FC = () => {
     setSupAllClientsLoading(false);
     setFetchedClients({});
   }, [currentUserRole, currentUserId, currentUserFinId]);
-
-  useEffect(() => {
-    if (currentUserRole === UserRole.SUPERVISOR) {
-      setSupMoreActiveLoaded(false);
-    }
-  }, [currentUserRole, supervisorInitialWeekIdsKey]);
 
   // 2. Dynamic, Role-based Resource Listeners (Keyed by primitives so login metadata updates never re-subscribe!)
   useEffect(() => {
@@ -396,42 +390,22 @@ const App: React.FC = () => {
     const oneYearAgo = Date.now() - (365 * 24 * 60 * 60 * 1000);
 
     if (currentUserRole === UserRole.SUPERVISOR) {
-      // Wait for weeks list so we subscribe directly to ONLY the first 2 weeks (current + previous)!
-      if (!coreReady.weeks) {
-        setSupInitialLoading(true);
-      } else if (supervisorInitialWeekIds.length > 0) {
-        setSupInitialLoading(true);
-        const initialWindowQuery = query(
-          collection(db, 'clients'),
-          where('weekId', 'in', supervisorInitialWeekIds)
-        );
-        unsubs.push(onSnapshot(initialWindowQuery, (snap) => {
-          const docs = snap.docs
-            .map(d => ({ id: d.id, ...d.data() } as Client))
-            .filter(c => !currentUserFinId || !c.financieraId || c.financieraId === currentUserFinId);
-          setOwnSupClients(docs);
-          setSupInitialLoading(false);
-        }, (err) => {
-          console.error("Error listening to initial active clients:", err);
-          setSupInitialLoading(false);
-        }));
-      } else {
-        // Fallback when financiera has 0 configured weeks
-        setSupInitialLoading(true);
-        const ownFallbackQuery = query(
-          collection(db, 'clients'),
-          where('supervisorId', '==', currentUserId)
-        );
-        unsubs.push(onSnapshot(ownFallbackQuery, (snap) => {
-          setOwnSupClients(snap.docs.map(d => ({ id: d.id, ...d.data() } as Client)));
-          setSupInitialLoading(false);
-          setSupMoreActiveLoaded(true);
-          setSupAllClientsLoaded(true);
-        }, (err) => {
-          console.error("Error listening to supervisor clients:", err);
-          setSupInitialLoading(false);
-        }));
-      }
+      // Load ALL clients registered/assigned to this supervisor on startup so renewals, search,
+      // duplicate/aval checks, and tab counts work immediately without opening "Todos" first.
+      setSupInitialLoading(true);
+      const ownAllQuery = query(
+        collection(db, 'clients'),
+        where('supervisorId', '==', currentUserId)
+      );
+      unsubs.push(onSnapshot(ownAllQuery, (snap) => {
+        setOwnSupClients(snap.docs.map(d => ({ id: d.id, ...d.data() } as Client)));
+        setSupInitialLoading(false);
+        setSupMoreActiveLoaded(true);
+        setSupAllClientsLoaded(true);
+      }, (err) => {
+        console.error("Error listening to supervisor clients:", err);
+        setSupInitialLoading(false);
+      }));
 
       setFinStreamClients([]);
 
@@ -509,7 +483,7 @@ const App: React.FC = () => {
     }
 
     return () => unsubs.forEach(f => f());
-  }, [currentUserRole, currentUserId, currentUserFinId, coreReady.weeks, supervisorInitialWeekIdsKey]);
+  }, [currentUserRole, currentUserId, currentUserFinId]);
 
   // On-demand loader for remaining active weeks (weeks 3-13) via "Cargar más"
   const loadMoreActiveWeeks = useCallback(async (): Promise<void> => {

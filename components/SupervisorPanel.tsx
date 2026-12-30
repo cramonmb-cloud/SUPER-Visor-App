@@ -3178,7 +3178,7 @@ export const SupervisorPanel: React.FC<SupervisorPanelProps> = ({
                         </div>
                     )}
 
-                    {/* PESTAÑAS: ACTIVOS (inicial) -> INACTIVOS -> ARCHIVADOS -> TODOS (lazy load por pestaña) */}
+                    {/* PESTAÑAS: ACTIVOS (inicial) -> INACTIVOS -> ARCHIVADOS -> TODOS */}
                     <div className="grid grid-cols-4 bg-slate-100 p-1 rounded-2xl gap-1 shadow-inner">
                         <button
                             onClick={() => handleSelectActivityTab('ACTIVE')}
